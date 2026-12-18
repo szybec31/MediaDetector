@@ -1,5 +1,3 @@
-import ProjectDetailsPage from "../components/ProjectDetails/ProjectDetailsPage";
-
 const pl = {
   app: {
     name: "MediaDetector",
@@ -123,16 +121,6 @@ const pl = {
     },
     success: "Pliki zostały dodane.",
   },
-  transcriptionModule: {
-    title: "",
-    description: "",
-    inputfiles: "",
-    parameters: "",
-
-
-
-  }
-  
 };
 
 export default pl;

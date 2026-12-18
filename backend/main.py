@@ -1,7 +1,7 @@
 from schemas import Project, ProjectCreate, ProfanityDictionary, ProjectDetails
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi import FastAPI, HTTPException, File, UploadFile, BackgroundTasks
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, File, UploadFile, BackgroundTasks, Request
+from fastapi.responses import FileResponse, JSONResponse
 from datetime import datetime
 from pathlib import Path
 import tempfile
@@ -11,7 +11,40 @@ import json
 import re
 import mimetypes
 
-app = FastAPI(title="MediaDetector")
+
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from services.face_recognition import get_face_analyzer
+from services.project_files import (
+    InvalidFilenameError,
+    resolve_project_file,
+)
+import onnxruntime as ort
+
+print(ort.__version__)
+print(ort.get_available_providers())
+ort.preload_dlls()
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    print("[FACE RECOGNITION] Ładowanie modelu...")
+
+    analyzer, providers = get_face_analyzer()
+
+    app.state.face_analyzer = analyzer
+
+    print(
+        "[FACE RECOGNITION] Model załadowany. "
+        f"Providers: {providers}"
+    )
+
+    yield
+
+    print("[FACE RECOGNITION] Zamykanie aplikacji...")
+
+app = FastAPI(title="MediaDetector",lifespan=lifespan,)
 
 
 app.add_middleware(
@@ -23,11 +56,17 @@ app.add_middleware(
 )
 
 
+@app.exception_handler(InvalidFilenameError)
+def handle_invalid_filename(request: Request, exc: InvalidFilenameError):
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
 PROJECTS_DIR = Path(__file__).resolve().parent.parent / "data"
 
 PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
 
 FILTER_WORDS_FILE = (Path(__file__).resolve().parent / "filter_words.json")
+
 
 @app.get("/")
 def root():
@@ -271,7 +310,7 @@ def delete_project(project_id: int):
 
 # Upload plików do projektu
 @app.post("/api/projects/{project_id}/files")
-async def upload_project_files(
+def upload_project_files(
     project_id: int,
     files: list[UploadFile] = File(...),
 ):
@@ -283,46 +322,21 @@ async def upload_project_files(
             detail="Projekt nie istnieje.",
         )
 
-    if not files:
-        raise HTTPException(
-            status_code=400,
-            detail="Nie przesłano żadnych plików.",
-        )
+    project_info = load_project_info(project_dir)
 
-    original_dir = project_dir
-    original_dir.mkdir(exist_ok=True)
-
-    project_file = project_dir / "project_info.json"
-
-    try:
-        with project_file.open("r", encoding="utf-8") as file:
-            project_info = json.load(file)
-    except (json.JSONDecodeError, OSError):
-        raise HTTPException(
-            status_code=500,
-            detail="Nie można odczytać informacji o projekcie.",
-        )
-
-    if "files" not in project_info:
-        project_info["files"] = []
-
-    saved_files = []
+    # Najpierw sprawdzamy wszystkie pliki, dopiero potem zapisujemy.
+    # Dzięki temu błędny plik nie zostawia połowy uploadu na dysku.
+    uploads: dict[str, UploadFile] = {}
 
     for uploaded_file in files:
-        if not uploaded_file.filename:
-            continue
-
-        filename = Path(uploaded_file.filename).name
+        filename = Path(uploaded_file.filename or "").name
 
         if not filename:
             continue
 
         content_type = uploaded_file.content_type or ""
 
-        if not (
-            content_type.startswith("audio/")
-            or content_type.startswith("video/")
-        ):
+        if not content_type.startswith(("audio/", "video/")):
             raise HTTPException(
                 status_code=400,
                 detail=(
@@ -331,9 +345,7 @@ async def upload_project_files(
                 ),
             )
 
-        destination = original_dir / filename
-
-        if destination.exists():
+        if filename in uploads or (project_dir / filename).exists():
             raise HTTPException(
                 status_code=409,
                 detail=(
@@ -342,50 +354,44 @@ async def upload_project_files(
                 ),
             )
 
-        try:
-            with destination.open("wb") as output_file:
-                shutil.copyfileobj(
-                    uploaded_file.file,
-                    output_file,
-                )
+        uploads[filename] = uploaded_file
 
-            file_size = destination.stat().st_size
+    if not uploads:
+        raise HTTPException(
+            status_code=400,
+            detail="Nie przesłano żadnych plików.",
+        )
 
-        except OSError:
-            raise HTTPException(
-                status_code=500,
-                detail=(
-                    f"Nie udało się zapisać pliku "
-                    f"'{filename}'."
-                ),
-            )
-
-        file_info = {
-            "name": filename,
-            "size": file_size,
-            "type": content_type,
-            "source": "original",
-        }
-
-        project_info["files"].append(file_info)
-        saved_files.append(file_info)
+    saved_files = []
+    created_paths = []
 
     try:
-        with project_file.open("w", encoding="utf-8") as file:
-            json.dump(
-                project_info,
-                file,
-                ensure_ascii=False,
-                indent=2,
-            )
-    except OSError:
+        for filename, uploaded_file in uploads.items():
+            destination = project_dir / filename
+
+            # Tryb "x" nie nadpisze pliku dodanego w międzyczasie.
+            with destination.open("xb") as output_file:
+                created_paths.append(destination)
+                shutil.copyfileobj(uploaded_file.file, output_file)
+
+            saved_files.append({
+                "name": filename,
+                "size": destination.stat().st_size,
+                "type": uploaded_file.content_type,
+                "source": "original",
+            })
+
+        project_info.setdefault("files", []).extend(saved_files)
+        save_project_info(project_dir, project_info)
+
+    except (OSError, HTTPException) as exc:
+        for path in created_paths:
+            path.unlink(missing_ok=True)
+
         raise HTTPException(
             status_code=500,
-            detail=(
-                "Pliki zostały zapisane, ale nie udało się "
-                "zaktualizować project_info.json."
-            ),
-        )
+            detail="Nie udało się zapisać plików.",
+        ) from exc
 
     return {
         "message": "Pliki zostały dodane.",
@@ -623,7 +629,7 @@ def delete_project_file(
         for file_info in project_info.get("files", [])
         if not (
             file_info.get("name") == filename
-            and file_info.get("source", "original") != "original"
+            and file_info.get("source", "original") != "source"
         )
     ]
 
@@ -677,7 +683,7 @@ def run_transcription(
             detail="Nie znaleziono projektu.",
         )
 
-    input_file = project_path / request.filename
+    input_file = resolve_project_file(project_path, request.filename)
 
     if not input_file.exists() or not input_file.is_file():
         raise HTTPException(
@@ -694,6 +700,10 @@ def run_transcription(
         ".ogg",
         ".aac",
         ".wma",
+        ".mov",
+        ".mkv",
+        ".avi",
+        ".webm",
     }:
         raise HTTPException(
             status_code=400,
@@ -767,7 +777,7 @@ def run_filter_words(
             detail="Nie znaleziono projektu.",
         )
 
-    input_file = project_path / request.filename
+    input_file = resolve_project_file(project_path, request.filename)
 
     if not input_file.exists() or not input_file.is_file():
         raise HTTPException(
@@ -848,7 +858,7 @@ def run_censor_transcription(
         )
 
     # Plik wejściowy — JSON transkrypcji
-    input_file = project_path / request.filename
+    input_file = resolve_project_file(project_path, request.filename)
 
     if not input_file.exists() or not input_file.is_file():
         raise HTTPException(
@@ -879,7 +889,7 @@ def run_censor_transcription(
         )
 
     detected_words_file = (
-        project_path / detected_words_filename
+        resolve_project_file(project_path, detected_words_filename)
     )
 
     if (
@@ -967,7 +977,7 @@ def run_add_subtitles(
             detail="Nie znaleziono projektu.",
         )
 
-    input_file = project_path / request.filename
+    input_file = resolve_project_file(project_path, request.filename)
 
     if not input_file.exists() or not input_file.is_file():
         raise HTTPException(
@@ -1045,13 +1055,11 @@ def start_mute_detected_words(
     request: ModuleRunRequest,
     background_tasks: BackgroundTasks
 ):
-    project_id = str(request.project_id)
-
     project_path = find_project_by_id(
         request.project_id
     )
 
-    if not project_path.exists():
+    if project_path is None:
         raise HTTPException(
             status_code=404,
             detail="Projekt nie istnieje.",
@@ -1066,8 +1074,7 @@ def start_mute_detected_words(
         )
 
     input_file = (
-        project_path
-        / input_filename
+        resolve_project_file(project_path, input_filename)
     )
 
     if not input_file.exists():
@@ -1095,8 +1102,7 @@ def start_mute_detected_words(
         )
 
     detected_words_file = (
-        project_path
-        / detected_words_filename
+        resolve_project_file(project_path, detected_words_filename)
     )
 
     if not detected_words_file.exists():
@@ -1197,7 +1203,7 @@ def start_split_media(
             detail="Nie wskazano pliku wejściowego.",
         )
 
-    input_file = project_path / input_filename
+    input_file = resolve_project_file(project_path, input_filename)
 
     if not input_file.exists():
         raise HTTPException(
@@ -1289,7 +1295,7 @@ def start_merge_media(
         )
 
     input_file = (
-        project_path / input_filename
+        resolve_project_file(project_path, input_filename)
     )
 
     if not input_file.exists():
@@ -1314,7 +1320,7 @@ def start_merge_media(
         )
 
     audio_file = (
-        project_path / audio_filename
+        resolve_project_file(project_path, audio_filename)
     )
 
     if not audio_file.exists():
@@ -1677,10 +1683,14 @@ def delete_profile(profile_id: int):
         "profile_id": profile_id,
     }
 
+from services.face_recognition import (
+    generate_face_embedding,
+)
 
-@app.post("/api/profiles/{profile_id}/photos", status_code=201)
+@app.post("/api/profiles/{profile_id}/photos",status_code=201,)
 async def add_profile_photos(
     profile_id: int,
+    request: Request,
     files: list[UploadFile] = File(...),
 ):
     if not files:
@@ -1692,17 +1702,33 @@ async def add_profile_photos(
     data = load_profiles_data()
     profile = find_profile(data, profile_id)
 
-    allowed_extensions = {".jpg", ".jpeg", ".png", ".webp"}
-    max_file_size = 15 * 1024 * 1024  # 15 MB na zdjęcie
+    if profile is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Nie znaleziono profilu.",
+        )
 
-    # Licznik zapisujemy w profilu, żeby ID zdjęć nie były ponownie używane.
+    analyzer = request.app.state.face_analyzer
+
+    allowed_extensions = {
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".webp",
+    }
+
+    max_file_size = 15 * 1024 * 1024
+
     if "next_photo_id" not in profile:
         existing_ids = [
             photo.get("id", 0)
             for photo in profile.get("photos", [])
             if isinstance(photo.get("id"), int)
         ]
-        profile["next_photo_id"] = max(existing_ids, default=0) + 1
+
+        profile["next_photo_id"] = (
+            max(existing_ids, default=0) + 1
+        )
 
     profile.setdefault("photos", [])
 
@@ -1712,75 +1738,136 @@ async def add_profile_photos(
     try:
         for upload in files:
             original_name = upload.filename or ""
-            extension = Path(original_name).suffix.lower()
+            extension = Path(
+                original_name
+            ).suffix.lower()
+
+            # ---------------------------------------------
+            # Rozszerzenie
+            # ---------------------------------------------
 
             if extension not in allowed_extensions:
                 raise HTTPException(
                     status_code=400,
                     detail=(
-                        f"Nieobsługiwany format pliku: {original_name}. "
+                        f"Nieobsługiwany format pliku: "
+                        f"{original_name}. "
                         "Dozwolone formaty: JPG, PNG, WEBP."
                     ),
                 )
 
-            if not upload.content_type or not upload.content_type.startswith("image/"):
+            # ---------------------------------------------
+            # MIME
+            # ---------------------------------------------
+
+            if (
+                not upload.content_type
+                or not upload.content_type.startswith("image/")
+            ):
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Plik nie jest obrazem: {original_name}",
+                    detail=(
+                        f"Plik nie jest obrazem: "
+                        f"{original_name}"
+                    ),
                 )
+
+            # ---------------------------------------------
+            # Odczyt
+            # ---------------------------------------------
 
             content = await upload.read()
 
             if not content:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Plik jest pusty: {original_name}",
+                    detail=(
+                        f"Plik jest pusty: "
+                        f"{original_name}"
+                    ),
                 )
 
             if len(content) > max_file_size:
                 raise HTTPException(
                     status_code=413,
-                    detail=f"Plik przekracza limit 15 MB: {original_name}",
+                    detail=(
+                        f"Plik przekracza limit 15 MB: "
+                        f"{original_name}"
+                    ),
                 )
+
+            # ---------------------------------------------
+            # ID zdjęcia
+            # ---------------------------------------------
 
             photo_id = profile["next_photo_id"]
             profile["next_photo_id"] += 1
 
-            safe_name = profile.get("safe_name") or make_safe_name(
-                profile["name"]
+            safe_name = (
+                profile.get("safe_name")
+                or make_safe_name(profile["name"])
             )
 
             filename = (
-                f"{safe_name}_{profile_id}_{photo_id}{extension}"
+                f"{safe_name}_"
+                f"{profile_id}_"
+                f"{photo_id}"
+                f"{extension}"
             )
 
-            # Nazwa jest generowana przez backend, a nie przyjmowana od klienta.
             destination = PROFILES_DIR / filename
+
+            # ---------------------------------------------
+            # Zapis zdjęcia
+            # ---------------------------------------------
+
             destination.write_bytes(content)
             saved_files.append(destination)
+
+            # ---------------------------------------------
+            # Embedding
+            # ---------------------------------------------
+
+            try:
+                embedding = generate_face_embedding(
+                    destination,
+                    analyzer,
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=str(exc),
+                )
+
+            # ---------------------------------------------
+            # Dane zdjęcia
+            # ---------------------------------------------
 
             photo = {
                 "id": photo_id,
                 "filename": filename,
                 "uploaded_at": now_iso(),
                 "embedding": {
-                    "model": None,
+                    "model": "buffalo_l",
                     "model_version": None,
-                    "vector": None,
-                    "status": "pending",
+                    "vector": embedding,
+                    "status": "ready",
                 },
             }
 
             profile["photos"].append(photo)
             added_photos.append(photo)
 
+        # ---------------------------------------------
+        # Zapis profili
+        # ---------------------------------------------
+
         save_profiles_data(data)
 
     except HTTPException:
-        # Jeśli walidacja któregoś pliku się nie powiedzie,
-        # usuwamy pliki zapisane w trakcie tego żądania.
         for path in saved_files:
             path.unlink(missing_ok=True)
+
         raise
 
     except OSError:
@@ -1790,6 +1877,18 @@ async def add_profile_photos(
         raise HTTPException(
             status_code=500,
             detail="Nie udało się zapisać zdjęć profilu.",
+        )
+
+    except Exception as exc:
+        for path in saved_files:
+            path.unlink(missing_ok=True)
+
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "Nie udało się przetworzyć zdjęć profilu: "
+                f"{exc}"
+            ),
         )
 
     return {
@@ -1912,3 +2011,74 @@ def get_profile_photo(filename: str):
 ###########################################
 # Moduł rozpoznawania i blurowania twarzy
 ###########################################
+
+from modules.runner import run_face_blur_job
+@router.post("/face-blur/run", response_model=ModuleJobResponse)
+async def run_face_recognition(
+    request: ModuleRunRequest,
+    background_tasks: BackgroundTasks,
+):
+    project_path = find_project_by_id(request.project_id)
+
+    if project_path is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Nie znaleziono projektu.",
+        )
+
+    input_file = resolve_project_file(project_path, request.filename)
+
+    if not input_file.exists():
+        raise HTTPException(
+            status_code=404,
+            detail="Nie znaleziono wybranego pliku.",
+        )
+
+    if input_file.suffix.lower() not in {
+        ".mp4",
+        ".avi",
+        ".mov",
+        ".mkv",
+        ".webm",
+    }:
+        raise HTTPException(
+            status_code=400,
+            detail="Moduł rozpoznawania twarzy wymaga pliku video.",
+        )
+
+    job = create_job(
+        module_id="face-recognition",
+        project_id=request.project_id,
+    )
+
+    background_tasks.add_task(
+        run_face_blur_job,
+        job_id=job.job_id,
+        project_path=project_path,
+        input_file=input_file,
+        parameters=request.parameters,
+    )
+
+    return {
+        "job_id": job.job_id,
+        "module_id": "face-recognition",
+        "project_id": request.project_id,
+        "status": job.status,
+        "progress": job.progress,
+        "message": job.message,
+        "output_files": job.output_files,
+    }
+
+@router.get("/face-blur/status/{job_id}")
+async def get_face_recognition_status(
+    job_id: str,
+):
+    job = get_job(job_id)
+
+    if job is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Nie znaleziono zadania.",
+        )
+
+    return job

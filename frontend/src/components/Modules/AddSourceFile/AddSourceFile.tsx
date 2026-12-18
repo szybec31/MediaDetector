@@ -1,5 +1,5 @@
 import {useRef,useState,type ChangeEvent,type DragEvent,} from "react";
-import { useParams, useNavigate } from "react-router-dom";
+import { useParams } from "react-router-dom";
 import { useLanguage } from "../../../i18n";
 
 import "./AddSourceFile.css";
@@ -19,7 +19,6 @@ function AddSourceFile() {
   const [dragActive, setDragActive] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
-  const navigate = useNavigate();
   const { t } = useLanguage();
   const [showInfo, setShowInfo] = useState(false);
 

@@ -10,6 +10,34 @@ if shutil.which("ffmpeg") is None:
     )
 
 
+def get_audio_codec(input_file: Path) -> str | None:
+    """Zwraca kodek pierwszej ścieżki audio albo None, gdy jej nie ma."""
+    result = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=codec_name",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(input_file),
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+    if result.returncode != 0:
+        raise RuntimeError(
+            "Nie udało się odczytać pliku wejściowego.\n\n"
+            + result.stderr
+        )
+
+    return result.stdout.strip() or None
+
+
 def split_media(
     project_path: Path,
     input_file: Path,
@@ -19,6 +47,13 @@ def split_media(
         raise FileNotFoundError(
             "Nie znaleziono pliku wejściowego:\n"
             f"{input_file}"
+        )
+
+    audio_codec = get_audio_codec(input_file)
+
+    if audio_codec is None:
+        raise ValueError(
+            "Film nie zawiera ścieżki audio, więc nie ma czego rozdzielić."
         )
 
     project_path.mkdir(exist_ok=True)
@@ -37,7 +72,7 @@ def split_media(
         / f"audio_{timestamp}.m4a"
     )
 
-    # Tylko video — bez ponownego kodowania.
+    # Tylko video — w miarę możliwości bez ponownego kodowania.
     video_command = [
         "ffmpeg",
         "-y",
@@ -58,6 +93,23 @@ def split_media(
     )
 
     if video_result.returncode != 0:
+        # Nie każdy kodek mieści się w MP4 — wtedy kodujemy do H.264.
+        video_command[video_command.index("copy"):-1] = [
+            "libx264",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+        ]
+        video_result = subprocess.run(
+            video_command,
+            capture_output=True,
+            text=True,
+        )
+
+    if video_result.returncode != 0:
+        video_output.unlink(missing_ok=True)
+
         raise RuntimeError(
             "Nie udało się wyodrębnić strumienia video.\n\n"
             + video_result.stderr
@@ -69,7 +121,8 @@ def split_media(
             "ale nie utworzył pliku video."
         )
 
-    # Tylko audio — bez ponownego kodowania.
+    # Tylko audio — AAC kopiujemy, inne kodeki zamieniamy na AAC,
+    # bo np. Opus i PCM nie mieszczą się w pliku M4A.
     audio_command = [
         "ffmpeg",
         "-y",
@@ -79,7 +132,7 @@ def split_media(
         "0:a:0",
         "-vn",
         "-c:a",
-        "copy",
+        "copy" if audio_codec == "aac" else "aac",
         str(audio_output),
     ]
 
@@ -94,6 +147,8 @@ def split_media(
         # usuwamy je, żeby nie zostawić częściowego wyniku.
         if video_output.exists():
             video_output.unlink()
+
+        audio_output.unlink(missing_ok=True)
 
         raise RuntimeError(
             "Nie udało się wyodrębnić strumienia audio.\n\n"

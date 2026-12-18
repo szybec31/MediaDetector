@@ -5,7 +5,6 @@ import Header from "../Header";
 import Footer from "../Footer";
 import InfoOverlay from "../InfoOverlay";
 
-import { useLanguage } from "../../i18n";
 import { moduleConfigs } from "./moduleConfigs";
 
 import type {
@@ -18,6 +17,20 @@ import type {
 import "./ModulePage.css";
 
 const API_URL = "http://localhost:8000";
+
+interface ProfilePhoto {
+  id: number;
+  filename: string;
+  uploaded_at: string | null;
+  embedding_status: string | null;
+}
+
+interface Profile {
+  id: number;
+  name: string;
+  created_at: string | null;
+  photos: ProfilePhoto[];
+}
 
 function formatFileSize(size: number): string {
   if (size < 1024) {
@@ -40,40 +53,16 @@ function getDefaultParameterValues(
   }, {});
 }
 
-function getParameterFiles(
-  parameter: ModuleParameter,
-  projectFiles: ProjectFile[]
-): ProjectFile[] {
-  if (parameter.type !== "file") {
-    return [];
+async function fetchProjectFiles(projectId: string): Promise<ProjectFile[]> {
+  const response = await fetch(`${API_URL}/api/projects/${projectId}`);
+
+  if (!response.ok) {
+    throw new Error("Nie udało się pobrać plików projektu.");
   }
 
-  if (parameter.id === "detected_words_file") {
-    return projectFiles.filter((file) => {
-      const filename = file.name.toLowerCase();
+  const data = await response.json();
 
-      return (
-        filename.endsWith(".json") &&
-        filename.startsWith("detected_words_")
-      );
-    });
-  }
-
-  if (parameter.id === "transcription") {
-    return projectFiles.filter((file) => {
-      const filename = file.name.toLowerCase();
-
-      return (
-        filename.endsWith(".json") &&
-        filename.startsWith("transcription_")
-      );
-    });
-  }
-
-  return projectFiles.filter((file) => 
-    { const filename = file.name.toLowerCase();
-      return filename.endsWith(".json") && filename !== "project_info.json"; 
-    });
+  return data.files ?? [];
 }
 
 function isProjectFileAllowed(
@@ -136,7 +125,6 @@ function getFileTypeLabel(config: ModuleConfig): string {
 export default function ModulePage() {
   const { projectId, moduleId } = useParams();
   const navigate = useNavigate();
-  const { t } = useLanguage();
 
   const config = moduleId ? moduleConfigs[moduleId] : undefined;
 
@@ -154,6 +142,53 @@ export default function ModulePage() {
   const [error, setError] = useState("");
 
   const [jobId, setJobId] = useState<string | null>(null);
+  
+  const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [loadingProfiles, setLoadingProfiles] = useState(false);
+
+  useEffect(() => {
+  if (config?.id !== "face-blur") {
+    return;
+  }
+
+  let cancelled = false;
+
+  const loadProfiles = async () => {
+    setLoadingProfiles(true);
+
+    try {
+      const response = await fetch(`${API_URL}/api/profiles`);
+
+      if (!response.ok) {
+        throw new Error("Nie udało się pobrać profili.");
+      }
+
+      const data = await response.json();
+
+      if (!cancelled) {
+        setProfiles(data.profiles ?? []);
+      }
+    } catch (loadError) {
+      if (!cancelled) {
+        setError(
+          loadError instanceof Error
+            ? loadError.message
+            : "Nie udało się pobrać profili."
+        );
+      }
+    } finally {
+      if (!cancelled) {
+        setLoadingProfiles(false);
+      }
+    }
+  };
+
+  loadProfiles();
+
+  return () => {
+    cancelled = true;
+  };
+}, [config?.id]);
 
   useEffect(() => {
     if (!config) {
@@ -173,17 +208,7 @@ export default function ModulePage() {
       setError("");
 
       try {
-        const response = await fetch(
-          `${API_URL}/api/projects/${projectId}`
-        );
-
-        if (!response.ok) {
-          throw new Error("Nie udało się pobrać plików projektu.");
-        }
-
-        const data = await response.json();
-
-        setProjectFiles(data.files ?? []);
+        setProjectFiles(await fetchProjectFiles(projectId));
       } catch (loadError) {
         setError(
           loadError instanceof Error
@@ -200,7 +225,7 @@ export default function ModulePage() {
 
  
     useEffect(() => {
-    if (!jobId || !config?.statusEndpoint) {
+    if (!jobId || !projectId || !config?.statusEndpoint) {
         return;
     }
 
@@ -232,6 +257,14 @@ export default function ModulePage() {
 
         if (data.status === "completed") {
             setLoading(false);
+
+            // Nowe pliki mają być od razu widoczne na listach wyboru.
+            const files = await fetchProjectFiles(projectId);
+
+            if (!cancelled) {
+                setProjectFiles(files);
+            }
+
             return;
         }
 
@@ -265,7 +298,7 @@ export default function ModulePage() {
         window.clearTimeout(timeoutId);
         }
     };
-    }, [jobId, config?.statusEndpoint]);
+    }, [jobId, projectId, config?.statusEndpoint]);
 
 
   const availableFiles =
@@ -528,6 +561,67 @@ export default function ModulePage() {
           </select>
         );
 
+      case "profile-checkboxes": {
+        const selectedIds = Array.isArray(value)
+          ? value.map(Number)
+          : [];
+
+        if (loadingProfiles) {
+          return (
+            <div className="module-empty-box">
+              Ładowanie profili...
+            </div>
+          );
+        }
+
+        if (profiles.length === 0) {
+          return (
+            <div className="module-empty-box">
+              Brak profili. Dodaj profile w sekcji profili, aby móc je rozpoznawać.
+            </div>
+          );
+        }
+
+        return (
+          <div className="module-profile-checkboxes">
+            {profiles.map((profile) => {
+              const checked = selectedIds.includes(profile.id);
+
+              const readyPhotos = profile.photos.filter(
+                (photo) => photo.embedding_status === "ready"
+              ).length;
+
+              return (
+                <label
+                  key={profile.id}
+                  className="module-checkbox"
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={(event) => {
+                      const nextIds = event.target.checked
+                        ? [...selectedIds, profile.id]
+                        : selectedIds.filter((id) => id !== profile.id);
+
+                      handleParameterChange(parameter, nextIds);
+                    }}
+                  />
+
+                  <span>
+                    {profile.name}
+                    <small>
+                      {" "}
+                      — zdjęcia z embeddingiem: {readyPhotos}/{profile.photos.length}
+                    </small>
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+        );
+      }
+
       default:
         return null;
     }
@@ -726,17 +820,20 @@ export default function ModulePage() {
                 </p>
               ) : (
                 <div className="module-output-files">
-                  {result.outputFiles.map((file,index) => (
-                    <div
-                      className="module-output-file"
-                      key={`${file.name}-${file.type}-${index}`}
-                    >
-                      <div>
-                        <strong>{file.name}</strong>
-                        <span>{formatFileSize(file.size)}</span>
+                  {result.outputFiles.map((filename) => {
+                    const file = projectFiles.find(
+                      (item) => item.name === filename
+                    );
+
+                    return (
+                      <div className="module-output-file" key={filename}>
+                        <div>
+                          <strong>{filename}</strong>
+                          {file && <span>{formatFileSize(file.size)}</span>}
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>

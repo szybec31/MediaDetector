@@ -122,6 +122,7 @@ function HomePage() {
                 <div className="projects-grid">
                   {projects.map((project) => (
                   <ProjectCard
+                    key={project.id}
                     project={project}
                     onClick={() =>
                       handleProjectClick(project.id)

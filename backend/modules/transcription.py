@@ -61,7 +61,8 @@ def transcribe_audio(
 
     segments, info = model.transcribe(
         str(input_file),
-        language=language,
+        # None oznacza automatyczne wykrywanie języka.
+        language=None if language == "auto" else language,
         beam_size=beam_size,
         vad_filter=vad_filter,
         word_timestamps=word_timestamps,

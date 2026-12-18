@@ -24,6 +24,7 @@ DEFAULT_PARAMETERS = {
     "blur_kernel": 51,               # nieparzysty, np. 31/51/71
     "ffmpeg_preset": "veryfast",     # ultrafast ... veryslow
     "ffmpeg_crf": 20,                # 0 - 51, niżej = lepsza jakość
+    "recognition_frames": 1,          # 1 - 10, pełna detekcja co N klatek
 }
 
 ALLOWED_DET_SIZES = {640, 800, 960, 1280}
@@ -101,6 +102,10 @@ def get_parameters(parameters: dict | None) -> dict:
     result["ffmpeg_crf"] = int(result["ffmpeg_crf"])
     if not 0 <= result["ffmpeg_crf"] <= 51:
         raise ValueError("ffmpeg_crf musi być z zakresu 0–51.")
+
+    result["recognition_frames"] = int(result["recognition_frames"])
+    if not 1 <= result["recognition_frames"] <= 10:
+        raise ValueError("recognition_frames musi być z zakresu 1-10.")
 
     return result
 
@@ -192,6 +197,47 @@ def cosine_similarity(embedding_a, embedding_b) -> float:
 
     return float(np.dot(a, b))
 
+def generate_face_embedding(
+    image_path: Path,
+    analyzer,
+) -> list[float]:
+    """
+    Generuje znormalizowany embedding dla zdjęcia zawierającego
+    dokładnie jedną twarz.
+    """
+
+    image = cv2.imread(str(image_path))
+
+    if image is None:
+        raise ValueError(
+            f"Nie można odczytać zdjęcia: {image_path.name}"
+        )
+
+    faces = analyzer.get(image)
+
+    if len(faces) == 0:
+        raise ValueError(
+            f"Nie wykryto twarzy na zdjęciu: {image_path.name}"
+        )
+
+    if len(faces) > 1:
+        raise ValueError(
+            f"Na zdjęciu wykryto więcej niż jedną twarz: "
+            f"{image_path.name}. "
+            "Zdjęcie profilowe musi zawierać dokładnie jedną twarz."
+        )
+
+    embedding = normalize_embedding(faces[0].embedding)
+
+    if embedding is None:
+        raise ValueError(
+            f"Nie udało się wygenerować embeddingu dla zdjęcia: "
+            f"{image_path.name}"
+        )
+
+    # numpy.float32 nie jest bezpośrednio serializowalne przez JSON,
+    # dlatego konwertujemy embedding na zwykłą listę floatów.
+    return embedding.astype(float).tolist()
 
 # ==========================================================
 # ZDJĘCIA REFERENCYJNE
@@ -262,6 +308,29 @@ def load_reference_embeddings(
 
     return references
 
+def load_profile_embeddings(profile) -> list[dict]:
+    references = []
+
+    for photo in profile.get("photos", []):
+        embedding_data = photo.get("embedding", {})
+
+        vector = embedding_data.get("vector")
+
+        if not vector:
+            continue
+
+        embedding = normalize_embedding(vector)
+
+        if embedding is None:
+            continue
+
+        references.append({
+            "photo_id": photo["id"],
+            "filename": photo["filename"],
+            "embedding": embedding,
+        })
+
+    return references
 
 # ==========================================================
 # ROZPOZNAWANIE
@@ -378,6 +447,13 @@ def process_faces(
     references,
     recognition_threshold: float,
 ):
+    """
+    Wykonuje pełną detekcję i rozpoznanie twarzy na bieżącej klatce.
+
+    Funkcja nie korzysta z trackera. Tracker jest obsługiwany przez
+    główną pętlę przetwarzania, dzięki czemu recognition_frames=1
+    zachowuje dokładnie dotychczasowe zachowanie modułu.
+    """
     faces = analyzer.get(frame)
     results = []
 
@@ -416,6 +492,119 @@ def process_faces(
     return results
 
 
+def create_kcf_tracker():
+    """
+    Tworzy tracker KCF niezależnie od wariantu API OpenCV.
+
+    W zależności od instalacji OpenCV KCF może być dostępny jako:
+    - cv2.TrackerKCF_create()
+    - cv2.legacy.TrackerKCF_create()
+    """
+    if hasattr(cv2, "TrackerKCF_create"):
+        return cv2.TrackerKCF_create()
+
+    legacy = getattr(cv2, "legacy", None)
+    if legacy is not None and hasattr(legacy, "TrackerKCF_create"):
+        return legacy.TrackerKCF_create()
+
+    raise RuntimeError(
+        "Tracker KCF nie jest dostępny w aktualnej instalacji OpenCV. "
+        "Dla recognition_frames > 1 zainstaluj wariant opencv-contrib-python "
+        "zawierający trackery KCF. recognition_frames=1 nie wymaga KCF."
+    )
+
+
+def bbox_to_tracker_rect(bbox):
+    """Konwertuje (x1, y1, x2, y2) na (x, y, width, height)."""
+
+    x1, y1, x2, y2 = bbox
+
+    x = int(round(float(x1)))
+    y = int(round(float(y1)))
+    width = int(round(float(x2) - float(x1)))
+    height = int(round(float(y2) - float(y1)))
+
+    return (
+        x,
+        y,
+        max(1, width),
+        max(1, height),
+    )
+
+
+def tracker_rect_to_bbox(rect, frame_shape):
+    """Konwertuje prostokąt trackera do ograniczonego bbox."""
+    frame_height, frame_width = frame_shape[:2]
+
+    x, y, width, height = rect
+    x1 = int(round(x))
+    y1 = int(round(y))
+    x2 = int(round(x + width))
+    y2 = int(round(y + height))
+
+    x1 = max(0, min(x1, frame_width - 1))
+    y1 = max(0, min(y1, frame_height - 1))
+    x2 = max(0, min(x2, frame_width))
+    y2 = max(0, min(y2, frame_height))
+
+    if x2 <= x1 or y2 <= y1:
+        return None
+
+    return (x1, y1, x2, y2)
+
+
+def initialize_trackers(frame, face_results):
+    """
+    Tworzy po jednym trackerze KCF dla każdej wykrytej twarzy.
+
+    Stan rozpoznania (matched/similarity/reference) jest kopiowany do
+    tracka i pozostaje aktywny pomiędzy kolejnymi pełnymi detekcjami.
+    """
+    tracks = []
+
+    for result in face_results:
+        bbox = result["bbox"]
+        tracker = create_kcf_tracker()
+        tracker.init(frame, bbox_to_tracker_rect(bbox))
+
+        tracks.append({
+            "tracker": tracker,
+            "bbox": bbox,
+            "matched": result["matched"],
+            "similarity": result["similarity"],
+            "reference": result["reference"],
+        })
+
+    return tracks
+
+
+def update_trackers(frame, tracks):
+    """
+    Aktualizuje wszystkie trackery KCF.
+
+    Zwraca (tracki, sukces). Jeżeli choć jeden tracker zgubi obiekt,
+    zwracamy sukces=False, aby główna pętla mogła natychmiast wykonać
+    pełną detekcję i rozpoznanie wszystkich twarzy.
+    """
+    updated_tracks = []
+
+    for track in tracks:
+        ok, rect = track["tracker"].update(frame)
+
+        if not ok:
+            return tracks, False
+
+        bbox = tracker_rect_to_bbox(rect, frame.shape)
+        if bbox is None:
+            return tracks, False
+
+        updated_track = track.copy()
+        updated_track["bbox"] = bbox
+        updated_tracks.append(updated_track)
+
+    return updated_tracks, True
+
+
 # ==========================================================
 # GŁÓWNA FUNKCJA MODUŁU
 # ==========================================================
@@ -423,7 +612,9 @@ def process_faces(
 def selective_face_blur(
     project_path: Path,
     input_file: Path,
-    reference_dir: Path,
+    references: list[dict],
+    analyzer,
+    providers,
     parameters: dict | None = None,
     progress_callback=None,
 ) -> Path:
@@ -440,7 +631,6 @@ def selective_face_blur(
 
     project_path = Path(project_path).resolve()
     input_file = Path(input_file).resolve()
-    reference_dir = Path(reference_dir).resolve()
 
     if not project_path.is_dir():
         raise RuntimeError("Katalog projektu nie istnieje.")
@@ -485,17 +675,6 @@ def selective_face_blur(
             )
 
         # --------------------------------------------------
-        # Model i referencje
-        # --------------------------------------------------
-
-        analyzer, providers = create_face_analyzer(params)
-
-        references = load_reference_embeddings(
-            analyzer,
-            reference_dir,
-        )
-
-        # --------------------------------------------------
         # Zapis klatek do pliku tymczasowego
         # --------------------------------------------------
 
@@ -514,6 +693,13 @@ def selective_face_blur(
             )
 
         frame_index = 0
+        tracks = []
+        full_recognition_count = 0
+        tracker_recovery_count = 0
+
+        # recognition_frames=1 zachowuje dokładnie dotychczasowy tryb:
+        # pełne rozpoznanie każdej klatki, bez tworzenia trackerów.
+        recognition_every = params["recognition_frames"]
 
         while True:
             ret, frame = cap.read()
@@ -523,12 +709,52 @@ def selective_face_blur(
 
             frame_index += 1
 
-            face_results = process_faces(
-                analyzer,
-                frame,
-                references,
-                params["recognition_threshold"],
-            )
+            if recognition_every == 1:
+                face_results = process_faces(
+                    analyzer,
+                    frame,
+                    references,
+                    params["recognition_threshold"],
+                )
+                full_recognition_count += 1
+
+            else:
+                # Pierwsza klatka zawsze wymaga pełnej detekcji.
+                # Następnie pełna detekcja odbywa się co N klatek.
+                scheduled_recognition = (
+                    frame_index == 1
+                    or (frame_index - 1) % recognition_every == 0
+                )
+
+                if scheduled_recognition:
+                    face_results = process_faces(
+                        analyzer,
+                        frame,
+                        references,
+                        params["recognition_threshold"],
+                    )
+                    full_recognition_count += 1
+                    tracks = initialize_trackers(frame, face_results)
+
+                else:
+                    # Tracker pracuje na niezmodyfikowanej klatce wejściowej.
+                    # Dopiero po update trackerów nakładamy blur.
+                    tracks, trackers_ok = update_trackers(frame, tracks)
+
+                    if not trackers_ok:
+                        # Jeżeli choć jedna twarz została zgubiona,
+                        # natychmiast odświeżamy wszystkie twarze przez InsightFace.
+                        face_results = process_faces(
+                            analyzer,
+                            frame,
+                            references,
+                            params["recognition_threshold"],
+                        )
+                        full_recognition_count += 1
+                        tracker_recovery_count += 1
+                        tracks = initialize_trackers(frame, face_results)
+
+                face_results = tracks
 
             for result in face_results:
                 # Dopasowana osoba zostaje bez rozmycia.
@@ -581,7 +807,12 @@ def selective_face_blur(
         ffmpeg_path,
         "-y",
         "-i", str(temp_output),
-        "-an",
+        "-i", str(input_file),
+        # Obraz z przetworzonych klatek, dźwięk (jeśli jest) z oryginału.
+        "-map", "0:v:0",
+        "-map", "1:a:0?",
+        "-c:a", "aac",
+        "-b:a", "192k",
         "-c:v", "libx264",
         "-preset", params["ffmpeg_preset"],
         "-crf", str(params["ffmpeg_crf"]),
@@ -615,6 +846,10 @@ def selective_face_blur(
 
     print(f"[FACE BLUR] Providers: {providers}")
     print(f"[FACE BLUR] Det size: {params['det_size']}")
+    print(f"[FACE BLUR] Recognition frames: {params['recognition_frames']}")
+    print(f"[FACE BLUR] Full recognitions: {full_recognition_count}")
+    if params["recognition_frames"] > 1:
+        print(f"[FACE BLUR] KCF tracker recoveries: {tracker_recovery_count}")
     print(f"[FACE BLUR] Frames: {frame_index}")
     print(f"[FACE BLUR] Elapsed: {elapsed:.1f} s")
     print(f"[FACE BLUR] Output: {final_output.name}")

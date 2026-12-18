@@ -19,13 +19,13 @@ FILTER_WORDS_FILE = (
 # WCZYTANIE SŁÓW
 # ==========================================================
 
-def load_filter_words() -> dict[str, str]:
+def load_filter_words() -> dict[tuple[str, ...], str]:
     """
     Zwraca słownik:
 
         {
-            "znormalizowane_slowo": "pl",
-            "another_word": "en"
+            ("znormalizowane_slowo",): "pl",
+            ("several", "word", "phrase"): "en"
         }
 
     """
@@ -41,7 +41,7 @@ def load_filter_words() -> dict[str, str]:
         )
     )
 
-    words: dict[str, str] = {}
+    words: dict[tuple[str, ...], str] = {}
 
     for language, language_words in data.items():
 
@@ -53,7 +53,11 @@ def load_filter_words() -> dict[str, str]:
             if not isinstance(word, str):
                 continue
 
-            normalized = normalize_word(word)
+            normalized = tuple(
+                part
+                for part in map(normalize_word, word.split())
+                if part
+            )
 
             if not normalized:
                 continue
@@ -129,56 +133,76 @@ def detect_filter_words(
         transcription_file
     )
 
+    segments = transcription.get("segments", [])
+
+    if segments and not any(
+        segment.get("words") for segment in segments
+    ):
+        raise ValueError(
+            "Transkrypcja nie zawiera znaczników czasu dla słów. "
+            "Wykonaj ją ponownie z włączoną opcją "
+            "„Znaczniki czasu dla słów”."
+        )
+
     detected_words = []
+    max_length = max(map(len, filter_words), default=0)
 
     # ------------------------------------------------------
     # Przeszukanie segmentów i słów z timestampami
     # ------------------------------------------------------
 
-    for segment in transcription.get(
-        "segments",
-        [],
-    ):
+    for segment in segments:
+        # (oryginalne słowo, znormalizowane, start, koniec)
+        words = []
 
-        for word_data in segment.get(
-            "words",
-            [],
-        ):
-
-            original_word = str(
-                word_data.get("word", "")
-            ).strip()
-
-            if not original_word:
-                continue
-
-            normalized = normalize_word(
-                original_word
-            )
-
-            language = filter_words.get(
-                normalized
-            )
-
-            if language is None:
-                continue
-
+        for word_data in segment.get("words", []):
+            original = str(word_data.get("word", "")).strip()
+            normalized = normalize_word(original)
             start = word_data.get("start")
             end = word_data.get("end")
 
-            if start is None or end is None:
+            if normalized and start is not None and end is not None:
+                words.append((original, normalized, start, end))
+
+        index = 0
+
+        while index < len(words):
+            # Najpierw najdłuższe wyrażenia, na końcu pojedyncze słowa.
+            for length in range(
+                min(max_length, len(words) - index), 0, -1
+            ):
+                group = words[index:index + length]
+                language = filter_words.get(
+                    tuple(word[1] for word in group)
+                )
+
+                if language is not None:
+                    break
+            else:
+                index += 1
                 continue
 
-            detected_words.append(
-                {
-                    "word": original_word,
-                    "normalized_word": normalized,
-                    "language": language,
-                    "start": start,
-                    "end": end,
-                    "duration": end - start,
-                }
-            )
+            start = group[0][2]
+            end = group[-1][3]
+
+            match = {
+                "word": " ".join(word[0] for word in group),
+                "normalized_word": " ".join(word[1] for word in group),
+                "language": language,
+                "start": start,
+                "end": end,
+                "duration": end - start,
+            }
+
+            if length > 1:
+                # Potrzebne do cenzurowania pojedynczych słów wyrażenia.
+                match["words"] = [
+                    {"word": word[0], "start": word[2], "end": word[3]}
+                    for word in group
+                ]
+
+            detected_words.append(match)
+            index += length
 
     # ------------------------------------------------------
     # Zapis wyniku

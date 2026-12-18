@@ -266,6 +266,18 @@ Interactive API documentation is available at:
 http://localhost:8000/docs
 ```
 
+## Running the Tests
+
+FFmpeg and FFprobe must be available in `PATH`. With the virtual environment active:
+
+```bash
+pip install -r requirements-dev.txt
+cd backend
+pytest
+```
+
+The tests use temporary directories and do not download or run the AI models.
+
 ## Running the Frontend
 
 In a separate terminal:

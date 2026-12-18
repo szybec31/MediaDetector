@@ -4,5 +4,5 @@ python-multipart
 faster-whisper
 numpy==2.2.6
 insightface==1.0.1
-onnxruntime==1.28.0
-opencv-python==4.12.0.88
+onnxruntime-gpu[cuda,cudnn]==1.28.0
+opencv-contrib-python==4.12.0.88

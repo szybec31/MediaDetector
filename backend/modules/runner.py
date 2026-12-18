@@ -1,6 +1,8 @@
 from pathlib import Path
 from typing import Any
+from services.face_recognition import get_face_analyzer
 from services.module_jobs import update_job
+from services.project_files import resolve_project_file
 
 from modules.transcription import transcribe_audio
 from modules.detect_filter_words import detect_filter_words
@@ -224,7 +226,7 @@ def run_censor_transcription_job(
             )
 
         detected_words_file = (
-            project_path / detected_words_filename
+            resolve_project_file(project_path, detected_words_filename)
         )
 
         if not detected_words_file.exists():
@@ -342,8 +344,7 @@ def run_add_subtitles_job(
             )
 
         transcription_file = (
-            project_path
-            / transcription_filename
+            resolve_project_file(project_path, transcription_filename)
         )
 
         if not transcription_file.exists():
@@ -496,8 +497,7 @@ def run_mute_detected_words_job(
             )
 
         detected_words_file = (
-            project_path
-            / detected_words_filename
+            resolve_project_file(project_path, detected_words_filename)
         )
 
         if not detected_words_file.exists():
@@ -753,7 +753,7 @@ def run_merge_media_job(
             )
 
         audio_file = (
-            project_path / audio_filename
+            resolve_project_file(project_path, audio_filename)
         )
 
         if not input_file.exists():
@@ -836,4 +836,187 @@ def run_merge_media_job(
             error=str(error),
         )
 
-from modules.face_blur import selective_face_blur
+import json
+from pathlib import Path
+from typing import Any
+
+from modules.face_blur import (
+    get_parameters,
+    selective_face_blur,
+    load_profile_embeddings,
+)
+
+
+def load_selected_profiles(
+    profiles_file: Path,
+    selected_profile_ids: list[str | int],
+) -> list[dict]:
+    with profiles_file.open("r", encoding="utf-8") as file:
+        data = json.load(file)
+
+    profiles = data.get("profiles", [])
+
+    selected_ids = {str(profile_id) for profile_id in selected_profile_ids}
+
+    references = []
+
+    for profile in profiles:
+        if str(profile.get("id")) not in selected_ids:
+            continue
+
+        references.extend(load_profile_embeddings(profile))
+
+    if not references:
+        raise ValueError(
+            "Nie znaleziono embeddingów wybranych profili."
+        )
+
+    return references
+
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parents[1]
+PROFILES_FILE = BASE_DIR / "profiles" / "profiles.json"
+
+def run_face_blur_job(
+    *,
+    job_id: str,
+    project_path: Path,
+    input_file: Path,
+    parameters: dict[str, Any],
+) -> None:
+    try:
+        update_job(
+            job_id,
+            status="running",
+            progress=0.05,
+            message="Wczytywanie ustawień rozpoznawania twarzy...",
+        )
+
+        if not input_file.exists():
+            raise FileNotFoundError(
+                f"Nie znaleziono pliku video:\n{input_file}"
+            )
+
+        selected_profile_ids = parameters.get(
+            "selected_profile_ids",
+            [],
+        )
+
+        if not selected_profile_ids:
+            raise ValueError(
+                "Nie wybrano żadnych profili do rozpoznawania."
+            )
+
+        references = load_selected_profiles(
+            profiles_file=PROFILES_FILE,
+            selected_profile_ids=selected_profile_ids,
+        )
+
+        update_job(
+            job_id,
+            status="running",
+            progress=0.07,
+            message="Ładowanie modelu rozpoznawania twarzy...",
+        )
+
+        # Urządzenie i rozmiar detekcji pochodzą z formularza modułu.
+        face_parameters = get_parameters(parameters)
+        analyzer, providers = get_face_analyzer(
+            provider=face_parameters["provider"],
+            det_size=face_parameters["det_size"],
+        )
+
+        update_job(
+            job_id,
+            status="running",
+            progress=0.10,
+            message="Rozpoznawanie twarzy i rozmywanie pozostałych...",
+        )
+
+        def update_progress(current_frame, total_frames):
+            if total_frames <= 0:
+                return
+
+            progress = 0.10 + (
+                0.75 * current_frame / total_frames
+            )
+
+            update_job(
+                job_id,
+                status="running",
+                progress=min(progress, 0.85),
+                message=(
+                    f"Przetwarzanie klatek "
+                    f"{current_frame}/{total_frames}..."
+                ),
+            )
+
+        output_file = selective_face_blur(
+            project_path=project_path,
+            input_file=input_file,
+            references=references,
+            analyzer=analyzer,
+            providers=providers,
+            parameters=parameters,
+            progress_callback=update_progress,
+        )
+
+        if not output_file:
+            raise RuntimeError(
+                "Moduł nie zwrócił ścieżki pliku wynikowego."
+            )
+
+        output_file = Path(output_file)
+
+        if not output_file.is_file():
+            raise RuntimeError(
+                "Moduł nie zwrócił istniejącego pliku wynikowego."
+            )
+
+        update_job(
+            job_id,
+            status="running",
+            progress=0.90,
+            message="Zapisywanie informacji o pliku...",
+        )
+
+        project_info = load_project_info(project_path)
+        files = project_info.get("files", [])
+
+        existing_names = {
+            file_entry.get("name")
+            for file_entry in files
+        }
+
+        if output_file.name not in existing_names:
+            files.append({
+                "name": output_file.name,
+                "size": output_file.stat().st_size,
+                "type": "video/mp4",
+                "source": "result",
+            })
+
+        project_info["files"] = files
+
+        save_project_info(project_path, project_info)
+
+        update_job(
+            job_id,
+            status="completed",
+            progress=1.0,
+            message="Rozpoznawanie i rozmywanie twarzy zakończone.",
+            output_files=[output_file.name],
+        )
+
+    except Exception as error:
+        update_job(
+            job_id,
+            status="failed",
+            progress=0.0,
+            message=(
+                "Rozpoznawanie i rozmywanie twarzy "
+                "zakończyło się błędem."
+            ),
+            error=str(error),
+        )
