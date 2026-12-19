@@ -5,10 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-import main
-from modules import runner, transcription
-from modules.face_blur import selective_face_blur
-from services import face_recognition
+from modules import transcription
 
 
 def codecs(path):
@@ -23,12 +20,30 @@ def codecs(path):
     return result.stdout.split()
 
 
+def volume(path, start, end):
+    """Średnia głośność fragmentu w dB."""
+    result = subprocess.run(
+        [
+            "ffmpeg", "-v", "info", "-ss", str(start), "-to", str(end),
+            "-i", str(path), "-vn", "-af", "volumedetect",
+            "-f", "null", "-",
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    return float(
+        result.stderr.split("mean_volume:")[1].split("dB")[0]
+    )
+
+
 def add(project, source):
     shutil.copy(source, project.path / source.name)
     return source.name
 
 
-# ---------------- rozdzielanie ----------------
+def add_json(project, name, data):
+    (project.path / name).write_text(json.dumps(data), encoding="utf-8")
+    return name
+
 
 @pytest.mark.parametrize("name, audio, video", [
     ("aac.mp4", "aac", "libx264"),
@@ -58,102 +73,60 @@ def test_split_explains_missing_audio(project, make_video):
     assert project.file_names() == []
 
 
-# ---------------- twarze ----------------
-
-@pytest.mark.parametrize("name, audio, expected", [
-    ("aac.mp4", "aac", ["h264", "aac"]),
-    ("silent.mp4", None, ["h264"]),
-])
-def test_face_blur_keeps_audio(project, make_video, name, audio, expected):
-    filename = add(project, make_video(name, audio))
-
-    output = selective_face_blur(
-        project.path,
-        project.path / filename,
-        references=[],
-        analyzer=SimpleNamespace(get=lambda frame: []),
-        providers=[],
-    )
-
-    assert codecs(output) == expected
-
-
-def test_face_blur_uses_selected_device_and_size(
-    project, make_video, monkeypatch, tmp_path
-):
-    profiles = tmp_path / "profiles.json"
-    profiles.write_text(json.dumps({"profiles": [{
-        "id": 1,
-        "photos": [{
-            "id": 1, "filename": "a.jpg", "embedding": {"vector": [1, 0]},
-        }],
-    }]}), encoding="utf-8")
-    monkeypatch.setattr(runner, "PROFILES_FILE", profiles)
-
-    requested = []
-
-    def fake_analyzer(provider, det_size):
-        requested.append((provider, det_size))
-        return SimpleNamespace(get=lambda frame: []), []
-
-    monkeypatch.setattr(runner, "get_face_analyzer", fake_analyzer)
+def test_split_and_merge_back(project, make_video):
     filename = add(project, make_video("aac.mp4"))
+    video, audio = project.run_job("split-media", filename)["output_files"]
+
+    job = project.run_job("merge-media", video, audio_file=audio)
+
+    assert job["status"] == "completed", job["error"]
+    assert codecs(project.path / job["output_files"][0]) == ["h264", "aac"]
+
+
+def test_mute_silences_only_detected_words(project, make_video):
+    filename = add(project, make_video("aac.mp4"))
+    words = add_json(project, "detected_words_1.json", {
+        "matches": [{"word": "x", "start": 0.0, "end": 0.5}],
+    })
 
     job = project.run_job(
-        "face-blur", filename,
-        provider="cpu", det_size="640", selected_profile_ids=[1],
+        "mute-detected-words", filename, detected_words_file=words
     )
 
     assert job["status"] == "completed", job["error"]
-    assert requested == [("cpu", 640)]
+    output = project.path / job["output_files"][0]
+    assert codecs(output) == ["h264", "aac"]
+    assert volume(output, 0.1, 0.4) < -60 < volume(output, 0.6, 0.9)
 
 
-@pytest.fixture
-def fake_models(monkeypatch):
-    """Podmienia ładowanie InsightFace i zapisuje, co zostało załadowane."""
-    state = SimpleNamespace(loaded=[], gpu_works=True)
+def test_subtitles_create_video_and_srt(project, make_video):
+    filename = add(project, make_video("aac.mp4"))
+    source = add_json(project, "transcription_1.json", {
+        "segments": [{"start": 0, "end": 3661.5, "text": " Cześć "}],
+    })
 
-    def create(parameters):
-        provider = parameters["provider"]
-        state.loaded.append((provider, parameters["det_size"]))
-        active = (
-            ["CUDAExecutionProvider"]
-            if provider == "cuda" and state.gpu_works
-            else ["CPUExecutionProvider"]
-        )
-        session = SimpleNamespace(get_providers=lambda: active)
-        analyzer = SimpleNamespace(
-            det_model=SimpleNamespace(session=session)
-        )
-        return analyzer, active
-
-    monkeypatch.setattr(face_recognition, "create_face_analyzer", create)
-    monkeypatch.setattr(
-        face_recognition.ort, "get_available_providers",
-        lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"],
+    job = project.run_job(
+        "add-subtitles", filename, transcription_file=source
     )
-    face_recognition._load_face_analyzer.cache_clear()
-    yield state
-    face_recognition._load_face_analyzer.cache_clear()
+
+    assert job["status"] == "completed", job["error"]
+    video, srt = job["output_files"]
+    assert codecs(project.path / video) == ["h264", "aac"]
+    assert (project.path / srt).read_text(encoding="utf-8-sig") == (
+        "1\n00:00:00,000 --> 01:01:01,500\nCześć\n"
+    )
 
 
-def test_analyzer_is_loaded_once_per_configuration(fake_models):
-    get = face_recognition.get_face_analyzer
+def test_broken_media_reports_error_and_leaves_no_output(project):
+    (project.path / "a.mp4").write_bytes(b"to nie jest film")
 
-    assert get("auto", 960)[0] is get("cuda", 960)[0]
-    get("cpu", 640)
+    job = project.run_job("split-media", "a.mp4")
 
-    assert fake_models.loaded == [("cuda", 960), ("cpu", 640)]
-
-
-def test_unavailable_gpu_falls_back_only_in_auto_mode(fake_models):
-    fake_models.gpu_works = False
-
-    _, providers = face_recognition.get_face_analyzer("auto", 960)
-    assert providers == ["CPUExecutionProvider"]
-
-    with pytest.raises(RuntimeError, match="CUDA"):
-        face_recognition.get_face_analyzer("cuda", 960)
+    assert job["status"] == "failed"
+    assert job["error"]
+    assert sorted(path.name for path in project.path.iterdir()) == [
+        "a.mp4", "project_info.json",
+    ]
 
 
 # ---------------- transkrypcja ----------------
@@ -161,32 +134,53 @@ def test_unavailable_gpu_falls_back_only_in_auto_mode(fake_models):
 @pytest.mark.parametrize("selected, expected", [
     ("auto", None), ("pl", "pl"),
 ])
-def test_transcription_language(tmp_path, monkeypatch, selected, expected):
+@pytest.mark.parametrize("extension", ["wav", "mp4", "mkv", "webm"])
+def test_transcription(project, monkeypatch, selected, expected, extension):
     received = {}
 
     def transcribe(path, **options):
         received.update(options)
-        return [], SimpleNamespace(
+        segment = SimpleNamespace(
+            start=0.0, end=1.0, text=" Cześć", words=None
+        )
+        return [segment], SimpleNamespace(
             language="pl", language_probability=1.0, duration=1.0
         )
 
-    monkeypatch.setattr(
-        transcription, "get_model",
-        lambda: SimpleNamespace(transcribe=transcribe),
-    )
-    source = tmp_path / "a.wav"
-    source.write_bytes(b"x")
+    def get_model(model_size, device):
+        received.update(model_size=model_size, device=device)
+        return SimpleNamespace(transcribe=transcribe)
 
-    transcription.transcribe_audio(tmp_path, source, language=selected)
-
-    assert received["language"] == expected
-
-
-@pytest.mark.parametrize("extension", ["mp4", "mkv", "mov", "avi", "webm"])
-def test_transcription_accepts_video(project, monkeypatch, extension):
-    monkeypatch.setattr(main, "run_transcription_job", lambda **kwargs: None)
+    monkeypatch.setattr(transcription, "get_model", get_model)
     (project.path / f"a.{extension}").write_bytes(b"x")
 
-    response = project.run("transcription", f"a.{extension}")
+    job = project.run_job(
+        "transcription", f"a.{extension}",
+        language=selected, model_size="medium", device="cpu",
+    )
 
-    assert response.status_code == 200
+    assert job["status"] == "completed", job["error"]
+    assert received["language"] == expected
+    assert (received["model_size"], received["device"]) == ("medium", "cpu")
+    txt, data = job["output_files"]
+    assert (project.path / txt).read_text(encoding="utf-8") == (
+        "00:00.000-00:01.000    Cześć"
+    )
+    assert data == txt.replace(".txt", ".json")
+
+
+def test_whisper_falls_back_to_cpu_only_in_auto_mode(monkeypatch):
+    def load(model_size, device):
+        if device == "cuda":
+            raise RuntimeError("brak biblioteki")
+        return device
+
+    monkeypatch.setattr(transcription, "load_model", load)
+
+    assert transcription.get_model("small", "auto") == "cpu"
+
+    with pytest.raises(RuntimeError, match="brak biblioteki"):
+        transcription.get_model("small", "cuda")
+
+    with pytest.raises(ValueError, match="model"):
+        transcription.get_model("nieznany", "cpu")

@@ -3,6 +3,9 @@ from datetime import datetime
 import json
 import re
 
+from modules.transcription import format_segments
+from services.project_files import new_output_paths
+
 
 def load_json_file(file_path: Path) -> dict:
     if not file_path.exists():
@@ -51,13 +54,6 @@ def mask_words_in_text(text: str, words: set[str]) -> str:
 
     return text
 
-
-def format_timestamp(seconds: float) -> str:
-    total_ms = round(seconds * 1000)
-    minutes, remainder = divmod(total_ms, 60_000)
-    seconds, milliseconds = divmod(remainder, 1000)
-
-    return f"{minutes:02}:{seconds:02}.{milliseconds:03}"
 
 def censor_transcription(
     project_path: Path,
@@ -123,24 +119,9 @@ def censor_transcription(
 
         corrected_segments.append(corrected_segment)
 
-    txt_lines = []
-
-    for segment in corrected_segments:
-        start = format_timestamp(segment["start"])
-        end = format_timestamp(segment["end"])
-        text = segment["text"]
-
-        txt_lines.append(f"{start}-{end}    {text}")
-
-    corrected_full_text = "\n".join(txt_lines)
-
-    timestamp = datetime.now().strftime("%d-%m-%Y_%H-%M-%S")
-
-    output_file = (
-        project_path
-        / f"censored_transcription_{timestamp}.json"
+    txt_file, output_file = new_output_paths(
+        project_path, "censored_transcription", ".txt", ".json"
     )
-    txt_file = project_path / f"censored_transcription_{timestamp}.txt"
 
     output_data = {
         "source_transcription": transcription_file.name,
@@ -151,7 +132,7 @@ def censor_transcription(
     }
 
     txt_file.write_text(
-        corrected_full_text,
+        format_segments(corrected_segments),
         encoding="utf-8",
     )
 

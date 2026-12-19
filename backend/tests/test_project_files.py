@@ -1,6 +1,9 @@
+import io
+import zipfile
+
 import pytest
 
-import main
+from api import projects
 
 
 def test_deleted_original_file_disappears_from_project(project):
@@ -28,7 +31,7 @@ def test_failed_write_leaves_no_files(project, monkeypatch):
     def fail(*args):
         raise OSError("brak miejsca")
 
-    monkeypatch.setattr(main.shutil, "copyfileobj", fail)
+    monkeypatch.setattr(projects.shutil, "copyfileobj", fail)
 
     assert project.upload(("a.mp4", b"x", "video/mp4")).status_code == 500
     assert not (project.path / "a.mp4").exists()
@@ -60,35 +63,51 @@ def test_modules_reject_paths_outside_project(project, module, filename):
     assert "Nieprawidłowa nazwa pliku" in response.json()["detail"]
 
 
-@pytest.mark.parametrize("module, parameter", [
-    ("censor-transcription", "detected_words_file"),
-    ("mute-detected-words", "detected_words_file"),
-    ("merge-media", "audio_file"),
+@pytest.mark.parametrize("module, filename, parameter", [
+    ("censor-transcription", "a.json", "detected_words_file"),
+    ("mute-detected-words", "a.mp4", "detected_words_file"),
+    ("merge-media", "a.mp4", "audio_file"),
+    ("add-subtitles", "a.mp4", "transcription_file"),
 ])
-def test_parameters_reject_paths_outside_project(project, module, parameter):
-    (project.path / "a.json").write_text("{}", encoding="utf-8")
+def test_parameters_reject_paths_outside_project(
+    project, module, filename, parameter
+):
+    (project.path / filename).write_text("{}", encoding="utf-8")
 
-    response = project.run(module, "a.json", **{parameter: "../b.json"})
+    response = project.run(module, filename, **{parameter: "../b.json"})
 
     assert response.status_code == 400
     assert "Nieprawidłowa nazwa pliku" in response.json()["detail"]
 
 
-def test_subtitles_reject_transcription_outside_project(project):
+def test_invalid_module_requests_are_rejected(project):
     (project.path / "a.mp4").write_bytes(b"x")
-
-    job = project.run_job(
-        "add-subtitles", "a.mp4", transcription_file="../b.json"
-    )
-
-    assert job["status"] == "failed"
-    assert "Nieprawidłowa nazwa pliku" in job["error"]
-
-
-def test_mute_in_missing_project_returns_404(project):
-    response = project.client.post(
+    missing_project = project.client.post(
         "/api/modules/mute-detected-words/run",
         json={"project_id": 999, "filename": "a.mp4"},
     )
 
-    assert response.status_code == 404
+    assert missing_project.status_code == 404
+    assert project.run("unknown", "a.mp4").status_code == 404
+    assert project.run("split-media", "missing.mp4").status_code == 404
+    assert project.run("filter-words", "a.mp4").status_code == 400
+    assert project.run("merge-media", "a.mp4").status_code == 400
+
+
+def test_damaged_project_does_not_hide_others(project):
+    broken = project.path.parent / "broken"
+    broken.mkdir()
+    (broken / "project_info.json").write_text("{", encoding="utf-8")
+
+    response = project.client.get("/api/projects")
+
+    assert [item["name"] for item in response.json()] == ["test"]
+
+
+def test_download_all_contains_project_files(project):
+    project.upload(("a.mp4", b"film", "video/mp4"))
+
+    response = project.client.get(f"{project.url}/files/download-all")
+
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        assert archive.read("a.mp4") == b"film"

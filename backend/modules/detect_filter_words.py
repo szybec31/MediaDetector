@@ -1,7 +1,8 @@
 from pathlib import Path
-from datetime import datetime
 import json
 import re
+
+from services.project_files import new_output_paths
 
 
 # ==========================================================
@@ -208,13 +209,8 @@ def detect_filter_words(
     # Zapis wyniku
     # ------------------------------------------------------
 
-    timestamp = datetime.now().strftime(
-        "%d-%m-%Y_%H-%M-%S"
-    )
-
-    output_file = (
-        project_path
-        / f"detected_words_{timestamp}.json"
+    [output_file] = new_output_paths(
+        project_path, "detected_words", ".json"
     )
 
     output_data = {
