@@ -1,28 +1,80 @@
-from datetime import datetime
-from pathlib import Path
+import ctypes
+import importlib.util
 import json
+import logging
+from datetime import datetime
+from functools import lru_cache
+from pathlib import Path
 
+import numpy as np
 from faster_whisper import WhisperModel
 
+from services.ffmpeg import ProgressCallback
+from services.project_files import new_output_paths
 
-MODEL_SIZE = "small"
-DEVICE = "cpu"
-COMPUTE_TYPE = "int8"
+logger = logging.getLogger(__name__)
 
-_model = None
+MODEL_SIZES = {"base", "small", "medium", "large-v3-turbo"}
+DEVICES = {"auto", "cuda", "cpu"}
 
 
-def get_model() -> WhisperModel:
-    global _model
+def preload_cuda_blas() -> None:
+    """
+    Wczytuje bibliotekę cuBLAS 12 zainstalowaną przez pip.
 
-    if _model is None:
-        _model = WhisperModel(
-            MODEL_SIZE,
-            device=DEVICE,
-            compute_type=COMPUTE_TYPE,
+    Whisper (CTranslate2) jest zbudowany dla CUDA 12, a ONNX Runtime
+    dla CUDA 13, dlatego potrzebują różnych wersji tej biblioteki.
+    """
+    spec = importlib.util.find_spec("nvidia")
+
+    for root in (spec.submodule_search_locations or []) if spec else []:
+        for name in ("cublasLt64_12.dll", "cublas64_12.dll"):
+            library = Path(root) / "cublas" / "bin" / name
+
+            if library.is_file():
+                ctypes.CDLL(str(library))
+
+
+# W pamięci trzymamy jeden model, bo karty graficzne mają jej niewiele.
+@lru_cache(maxsize=1)
+def load_model(model_size: str, device: str) -> WhisperModel:
+    if device == "cuda":
+        preload_cuda_blas()
+
+    model = WhisperModel(
+        model_size,
+        device=device,
+        compute_type="int8_float16" if device == "cuda" else "int8",
+    )
+
+    if device == "cuda":
+        # Brak bibliotek CUDA wychodzi na jaw dopiero przy obliczeniach,
+        # więc sprawdzamy model na sekundzie ciszy.
+        segments, _ = model.transcribe(
+            np.zeros(16_000, dtype=np.float32), language="en"
         )
+        list(segments)
 
-    return _model
+    logger.info("Model Whisper: %s, %s", model_size, device)
+    return model
+
+
+def get_model(model_size: str, device: str) -> WhisperModel:
+    if model_size not in MODEL_SIZES:
+        raise ValueError(f"Nieobsługiwany model Whisper: {model_size}.")
+
+    if device not in DEVICES:
+        raise ValueError("Urządzenie musi mieć wartość auto, cuda lub cpu.")
+
+    if device != "auto":
+        return load_model(model_size, device)
+
+    try:
+        return load_model(model_size, "cuda")
+    except (RuntimeError, ValueError, OSError) as error:
+        logger.warning("Whisper nie działa na GPU (%s). Używam CPU.", error)
+        return load_model(model_size, "cpu")
+
 
 def format_timestamp(seconds: float) -> str:
     total_ms = round(seconds * 1000)
@@ -31,111 +83,67 @@ def format_timestamp(seconds: float) -> str:
 
     return f"{minutes:02}:{seconds:02}.{milliseconds:03}"
 
+
+def format_segments(segments: list[dict]) -> str:
+    return "\n".join(
+        f"{format_timestamp(segment['start'])}-"
+        f"{format_timestamp(segment['end'])}    {segment['text']}"
+        for segment in segments
+    )
+
+
 def transcribe_audio(
     project_path: Path,
     input_file: Path,
-    progress_callback=None,
+    on_progress: ProgressCallback,
     language: str = "pl",
+    model_size: str = "small",
+    device: str = "auto",
     beam_size: int = 5,
     vad_filter: bool = True,
     word_timestamps: bool = True,
 ) -> list[Path]:
-    """
-    Wykonuje transkrypcję i zapisuje pliki wynikowe
-    bezpośrednio w katalogu projektu.
-
-    Zwraca listę utworzonych plików.
-    """
-
-    if not input_file.exists():
-        raise FileNotFoundError(
-            f"Nie znaleziono pliku wejściowego: {input_file.name}"
-        )
-
-    if not input_file.is_file():
-        raise ValueError(
-            f"Ścieżka nie wskazuje na plik: {input_file.name}"
-        )
-
-    model = get_model()
-
-    segments, info = model.transcribe(
+    """Wykonuje transkrypcję i zapisuje ją jako TXT oraz JSON."""
+    segments, info = get_model(model_size, device).transcribe(
         str(input_file),
-        language=language,
+        # None oznacza automatyczne wykrywanie języka.
+        language=None if language == "auto" else language,
         beam_size=beam_size,
         vad_filter=vad_filter,
         word_timestamps=word_timestamps,
     )
-
-    transcription_segments = []
-    full_text = []
-
-    total_duration = info.duration or 0.0
+    results = []
 
     for index, segment in enumerate(segments):
-        words = []
-
-        if segment.words:
-            for word in segment.words:
-                words.append(
-                    {
-                        "word": word.word,
-                        "start": word.start,
-                        "end": word.end,
-                    }
-                )
-
-        segment_data = {
+        results.append({
             "id": index,
             "start": segment.start,
             "end": segment.end,
             "text": segment.text.strip(),
-            "words": words,
-        }
+            "words": [
+                {"word": word.word, "start": word.start, "end": word.end}
+                for word in segment.words or []
+            ],
+        })
 
-        transcription_segments.append(segment_data)
-        full_text.append(segment.text.strip())
+        if info.duration:
+            on_progress(min(segment.end / info.duration, 1.0))
 
-        if progress_callback is not None and total_duration > 0:
-            progress = segment.end / total_duration
-            progress = min(max(progress, 0.0), 1.0)
-
-            progress_callback(progress)
-
-    timestamp = datetime.now().strftime("%d-%m-%Y_%H-%M-%S")
-
-    txt_path = project_path / f"transcription_{timestamp}.txt"
-    json_path = project_path / f"transcription_{timestamp}.json"
-
-    txt_lines = []
-
-    for segment in transcription_segments:
-        start = format_timestamp(segment["start"])
-        end = format_timestamp(segment["end"])
-        text = segment["text"]
-
-        txt_lines.append(f"{start}-{end}    {text}")
-
-    txt_content = "\n".join(txt_lines)
-
-    txt_path.write_text(
-        txt_content,
-        encoding="utf-8",
+    txt_path, json_path = new_output_paths(
+        project_path, "transcription", ".txt", ".json"
     )
-
-    json_data = {
-        "source_file": input_file.name,
-        "language": info.language,
-        "language_probability": info.language_probability,
-        "duration": info.duration,
-        "model": MODEL_SIZE,
-        "created_at": datetime.now().isoformat(),
-        "segments": transcription_segments,
-    }
-
+    txt_path.write_text(format_segments(results), encoding="utf-8")
     json_path.write_text(
         json.dumps(
-            json_data,
+            {
+                "source_file": input_file.name,
+                "language": info.language,
+                "language_probability": info.language_probability,
+                "duration": info.duration,
+                "model": model_size,
+                "created_at": datetime.now().isoformat(),
+                "segments": results,
+            },
             ensure_ascii=False,
             indent=4,
         ),

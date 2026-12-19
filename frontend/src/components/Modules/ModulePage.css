@@ -543,6 +543,31 @@
   outline-offset: 2px; 
 }
 
+.module-profile-checkboxes {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.module-profile-checkboxes .module-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid #374151;
+  border-radius: 8px;
+  background: #151d2b;
+  cursor: pointer;
+}
+
+.module-profile-checkboxes .module-checkbox:hover {
+  background: #263244;
+}
+
+.module-profile-checkboxes .module-checkbox small {
+  color: #9ca3af;
+}
+
 /* Responsywność */
 
 @media (max-width: 800px) {

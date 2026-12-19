@@ -223,10 +223,6 @@ function ProjectDetailsPage() {
     loadProject();
   }, [projectId]);
 
-  const handleBack = () => {
-    navigate("/");
-  };
-
   const handleDeleteProject = async () => {
     if (!project) {
       return;
@@ -272,25 +268,6 @@ function ProjectDetailsPage() {
         );
       }
     }
-  };
-
-  const handleDownloadAll = () => {
-    console.log(
-      "Pobieranie wszystkich plików:",
-      project?.id
-    );
-  };
-
-  const handleNewProject = () => {
-    navigate("/projects/new");
-  };
-
-  const handleNewPerson = () => {
-    console.log("Nowa osoba");
-  };
-
-  const handleProfanityDictionary = () => {
-    navigate("/profanity-dictionary");
   };
 
   const handleDownloadFile = (filename: string) => {

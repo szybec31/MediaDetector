@@ -1,79 +1,39 @@
 from pathlib import Path
-from datetime import datetime
-import subprocess
-import shutil
 
-
-if shutil.which("ffmpeg") is None:
-    raise RuntimeError(
-        "FFmpeg nie został znaleziony w PATH."
-    )
+from services.ffmpeg import (
+    ProgressCallback,
+    get_audio_codec,
+    get_duration,
+    run_keeping_video,
+)
+from services.project_files import new_output_paths
 
 
 def merge_media(
     project_path: Path,
     video_file: Path,
     audio_file: Path,
-) -> Path:
+    on_progress: ProgressCallback,
+) -> list[Path]:
+    """Łączy obraz z jednego pliku z dźwiękiem z drugiego."""
+    audio_codec = get_audio_codec(audio_file)
 
-    if not video_file.exists():
-        raise FileNotFoundError(
-            "Nie znaleziono pliku video:\n"
-            f"{video_file}"
-        )
+    if audio_codec is None:
+        raise ValueError("Wybrany plik audio nie zawiera dźwięku.")
 
-    if not audio_file.exists():
-        raise FileNotFoundError(
-            "Nie znaleziono pliku audio:\n"
-            f"{audio_file}"
-        )
+    [output_file] = new_output_paths(project_path, "merged", ".mp4")
 
-    project_path.mkdir(exist_ok=True)
-
-    timestamp = datetime.now().strftime(
-        "%d-%m-%Y_%H-%M-%S"
+    run_keeping_video(
+        lambda video: [
+            "-i", str(video_file), "-i", str(audio_file),
+            "-map", "0:v:0", "-map", "1:a:0", *video,
+            # Przeglądarki nie odtwarzają np. PCM w pliku MP4.
+            "-c:a", "copy" if audio_codec == "aac" else "aac",
+            "-shortest",
+        ],
+        output_file,
+        get_duration(video_file),
+        on_progress,
     )
 
-    output_file = (
-        project_path
-        / f"merged_{timestamp}.mp4"
-    )
-
-    command = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        str(video_file),
-        "-i",
-        str(audio_file),
-        "-map",
-        "0:v:0",
-        "-map",
-        "1:a:0",
-        "-c:v",
-        "copy",
-        "-c:a",
-        "copy",
-        "-shortest",
-        str(output_file),
-    ]
-
-    result = subprocess.run(
-        command,
-        capture_output=True,
-        text=True,
-    )
-
-    if result.returncode != 0:
-        raise RuntimeError(
-            "Nie udało się połączyć video i audio.\n\n"
-            + result.stderr
-        )
-
-    if not output_file.exists():
-        raise RuntimeError(
-            "FFmpeg zakończył działanie, "
-            "ale nie utworzył pliku wynikowego."
-        )
-
-    return output_file
+    return [output_file]

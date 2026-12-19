@@ -16,6 +16,7 @@ export type ModuleParameterType =
   | "select"
   | "checkbox"
   | "multiselect"
+  | "profile-checkboxes"
   | "file";
 
 export interface ModuleParameter {
@@ -24,7 +25,7 @@ export interface ModuleParameter {
   type: ModuleParameterType;
   description?: string;
   required?: boolean;
-  defaultValue?: string | number | boolean | string[];
+  defaultValue?: string | number | boolean | string[] | number[];
   min?: number;
   max?: number;
   step?: number;
@@ -58,16 +59,10 @@ export interface ProjectFile {
   source?: string;
 }
 
-export interface ModuleResultFile {
-  name: string;
-  size: number;
-  type: string;
-  source?: string;
-}
-
 export interface ModuleResult {
   status: "pending" | "running" | "completed" | "failed";
   progress: number;
   message?: string;
-  outputFiles?: ModuleResultFile[];
+  /** Nazwy plików; szczegóły są na liście plików projektu. */
+  outputFiles?: string[];
 }

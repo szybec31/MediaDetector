@@ -248,6 +248,23 @@ export const moduleConfigs: Record<string, ModuleConfig> = {
         max: 51,
         step: 1,
       },
+      {
+        id: "recognition_frames",
+        label: "Co ile klatek wykonujemy pełną analizę twarzy",
+        type: "number",
+        defaultValue: 1,
+        min: 1,
+        max: 10,
+        step: 1,
+      },
+      {
+        id: "selected_profile_ids",
+        label: "Profile rozpoznawane",
+        type: "profile-checkboxes",
+        description:
+          "Zaznaczone osoby pozostaną widoczne. Twarze pozostałych osób zostaną rozmyte.",
+        defaultValue: [],
+      }
     ],
     runEndpoint: "/api/modules/face-blur/run",
     statusEndpoint: "/api/modules/face-blur/status",

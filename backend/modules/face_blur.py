@@ -1,622 +1,374 @@
+"""Rozmywanie twarzy osób spoza wybranych profili."""
+
 from __future__ import annotations
 
-from datetime import datetime
-from pathlib import Path
-import subprocess
-import shutil
+import logging
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
 
 import cv2
 import numpy as np
-import insightface
-import onnxruntime as ort
+from insightface.app.common import Face
 
+from services.face_recognition import normalize_embedding
+from services.ffmpeg import FrameEncoder
+from services.project_files import new_output_paths
 
-# ==========================================================
-# PARAMETRY DOMYŚLNE
-# ==========================================================
+logger = logging.getLogger(__name__)
 
 DEFAULT_PARAMETERS = {
-    "provider": "auto",              # auto | cuda | cpu
-    "det_size": 960,                 # 640 | 800 | 960 | 1280
-    "recognition_threshold": 0.45,   # 0.0 - 1.0
-    "blur_padding": 0.35,            # 0.0 - 1.0
-    "blur_kernel": 51,               # nieparzysty, np. 31/51/71
-    "ffmpeg_preset": "veryfast",     # ultrafast ... veryslow
-    "ffmpeg_crf": 20,                # 0 - 51, niżej = lepsza jakość
+    "provider": "auto",             # auto | cuda | cpu
+    "det_size": 960,                # 640 | 800 | 960 | 1280
+    "recognition_threshold": 0.45,  # 0.0 - 1.0
+    "blur_padding": 0.35,           # 0.0 - 1.0
+    "blur_kernel": 51,              # 3 - 101, więcej = mocniejsze rozmycie
+    "ffmpeg_preset": "veryfast",    # ultrafast ... veryslow
+    "ffmpeg_crf": 20,               # 0 - 51, niżej = lepsza jakość
+    "recognition_frames": 3,        # 1 - 10, rozpoznawanie osób co N klatek
 }
 
-ALLOWED_DET_SIZES = {640, 800, 960, 1280}
-
-ALLOWED_PRESETS = {
-    "ultrafast",
-    "superfast",
-    "veryfast",
-    "faster",
-    "fast",
-    "medium",
-    "slow",
-    "slower",
-    "veryslow",
+ALLOWED_VALUES = {
+    "provider": {"auto", "cuda", "cpu"},
+    "det_size": {640, 800, 960, 1280},
+    "ffmpeg_preset": {
+        "ultrafast", "superfast", "veryfast", "faster", "fast",
+        "medium", "slow", "slower", "veryslow",
+    },
 }
 
+ALLOWED_RANGES = {
+    "recognition_threshold": (0.0, 1.0),
+    "blur_padding": (0.0, 1.0),
+    "blur_kernel": (3, 101),
+    "ffmpeg_crf": (0, 51),
+    "recognition_frames": (1, 10),
+}
 
-# ==========================================================
-# WALIDACJA PARAMETRÓW
-# ==========================================================
+# Minimalne nakładanie się ramek, by uznać je za tę samą twarz.
+MIN_OVERLAP = 0.5
+
+# Średnia zmiana piksela (0-255), od której klatka jest nowym ujęciem.
+SCENE_CHANGE = 30.0
+
+# Przez tyle klatek rozmywamy miejsce, w którym detektor zgubił twarz.
+HOLD_FRAMES = 5
+
+BBox = tuple[int, int, int, int]
+
 
 def get_parameters(parameters: dict | None) -> dict:
-    """
-    Łączy parametry przekazane przez API z wartościami domyślnymi.
-    Waliduje wartości przed uruchomieniem przetwarzania.
-    """
+    """Uzupełnia parametry domyślnymi wartościami i sprawdza zakresy."""
+    result = {}
 
-    result = DEFAULT_PARAMETERS.copy()
-    if parameters:
-        result.update(parameters)
+    for name, default in DEFAULT_PARAMETERS.items():
+        value = (parameters or {}).get(name, default)
 
-    result["provider"] = str(result["provider"]).lower()
+        try:
+            value = type(default)(value)
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                f"Nieprawidłowa wartość parametru {name}: {value!r}."
+            ) from error
 
-    if result["provider"] not in {"auto", "cuda", "cpu"}:
-        raise ValueError(
-            "provider musi mieć wartość: auto, cuda lub cpu."
-        )
+        if name in ALLOWED_VALUES and value not in ALLOWED_VALUES[name]:
+            raise ValueError(
+                f"{name} musi mieć jedną z wartości: "
+                f"{sorted(ALLOWED_VALUES[name])}."
+            )
 
-    result["det_size"] = int(result["det_size"])
-    if result["det_size"] not in ALLOWED_DET_SIZES:
-        raise ValueError(
-            f"det_size musi być jedną z wartości: "
-            f"{sorted(ALLOWED_DET_SIZES)}."
-        )
+        if name in ALLOWED_RANGES:
+            low, high = ALLOWED_RANGES[name]
 
-    result["recognition_threshold"] = float(
-        result["recognition_threshold"]
-    )
-    if not 0.0 <= result["recognition_threshold"] <= 1.0:
-        raise ValueError(
-            "recognition_threshold musi być z zakresu 0–1."
-        )
+            if not low <= value <= high:
+                raise ValueError(f"{name} musi być z zakresu {low}-{high}.")
 
-    result["blur_padding"] = float(result["blur_padding"])
-    if not 0.0 <= result["blur_padding"] <= 1.0:
-        raise ValueError(
-            "blur_padding musi być z zakresu 0–1."
-        )
-
-    result["blur_kernel"] = int(result["blur_kernel"])
-    if result["blur_kernel"] < 3:
-        raise ValueError("blur_kernel musi wynosić co najmniej 3.")
-
-    # Kernel Gaussa musi być nieparzysty.
-    if result["blur_kernel"] % 2 == 0:
-        result["blur_kernel"] += 1
-
-    result["ffmpeg_preset"] = str(result["ffmpeg_preset"])
-    if result["ffmpeg_preset"] not in ALLOWED_PRESETS:
-        raise ValueError(
-            f"Nieobsługiwany preset FFmpeg: "
-            f"{result['ffmpeg_preset']}."
-        )
-
-    result["ffmpeg_crf"] = int(result["ffmpeg_crf"])
-    if not 0 <= result["ffmpeg_crf"] <= 51:
-        raise ValueError("ffmpeg_crf musi być z zakresu 0–51.")
+        result[name] = value
 
     return result
 
 
-# ==========================================================
-# INSIGHTFACE / PROVIDER
-# ==========================================================
+def load_profile_embeddings(
+    profiles: list[dict],
+    selected_profile_ids: list[str | int],
+) -> list[np.ndarray]:
+    selected = {str(profile_id) for profile_id in selected_profile_ids}
 
-def create_face_analyzer(parameters: dict):
+    if not selected:
+        raise ValueError("Nie wybrano żadnych profili do rozpoznawania.")
+
+    embeddings = []
+
+    for profile in profiles:
+        if str(profile.get("id")) not in selected:
+            continue
+
+        for photo in profile.get("photos", []):
+            vector = (photo.get("embedding") or {}).get("vector")
+            embedding = normalize_embedding(vector) if vector else None
+
+            if embedding is not None:
+                embeddings.append(embedding)
+
+    if not embeddings:
+        raise ValueError(
+            "Wybrane profile nie mają zdjęć z rozpoznaną twarzą."
+        )
+
+    return embeddings
+
+
+def overlap(a: BBox, b: BBox) -> float:
+    """Stosunek części wspólnej dwóch ramek do ich sumy (IoU)."""
+    width = min(a[2], b[2]) - max(a[0], b[0])
+    height = min(a[3], b[3]) - max(a[1], b[1])
+
+    if width <= 0 or height <= 0:
+        return 0.0
+
+    common = width * height
+    area_a = (a[2] - a[0]) * (a[3] - a[1])
+    area_b = (b[2] - b[0]) * (b[3] - b[1])
+
+    return common / (area_a + area_b - common)
+
+
+@dataclass
+class Track:
+    bbox: BBox
+    known: bool
+    missed: int = 0
+
+
+class FaceTracker:
     """
-    Tworzy model InsightFace.
+    Wskazuje twarze do rozmycia.
 
-    auto:
-        CUDA, jeśli jest dostępne, w przeciwnym razie CPU.
-
-    cuda:
-        Wymaga dostępnego CUDAExecutionProvider.
-
-    cpu:
-        Wymusza CPUExecutionProvider.
+    Detekcja działa w każdej klatce, więc nowa twarz nigdy nie czeka na
+    rozmycie. Kosztowne rozpoznawanie wykonujemy co N klatek, dla nowych
+    twarzy i po zmianie ujęcia; pomiędzy wynik przechodzi na ramkę, która
+    pokrywa się z ramką z poprzedniej klatki.
     """
 
-    available = ort.get_available_providers()
-    requested = parameters["provider"]
+    def __init__(
+        self,
+        analyzer,
+        embeddings: list[np.ndarray],
+        threshold: float,
+        recognize_every: int,
+    ):
+        self._detector = analyzer.det_model
+        self._recognizer = analyzer.models["recognition"]
+        self._embeddings = embeddings
+        self._threshold = threshold
+        self._recognize_every = recognize_every
+        self._tracks: list[Track] = []
+        self._thumbnail = None
+        self._frame_index = 0
+        self.recognitions = 0
 
-    if requested == "cuda":
-        if "CUDAExecutionProvider" not in available:
-            raise RuntimeError(
-                "Wybrano CUDA, ale ONNX Runtime nie udostępnia "
-                "CUDAExecutionProvider. Sprawdź instalację "
-                "onnxruntime-gpu i zgodność CUDA/cuDNN."
+    def update(self, frame) -> list[BBox]:
+        if self._is_new_scene(frame):
+            self._tracks = []
+
+        refresh = self._frame_index % self._recognize_every == 0
+        self._frame_index += 1
+
+        boxes, keypoints = self._detector.detect(frame)
+        height, width = frame.shape[:2]
+        faces = []
+
+        for box, points in zip(boxes, keypoints):
+            x1, y1, x2, y2 = (int(value) for value in box[:4])
+            bbox = (
+                max(0, x1), max(0, y1), min(width, x2), min(height, y2)
             )
 
-        providers = [
-            "CUDAExecutionProvider",
-            "CPUExecutionProvider",
-        ]
-        ctx_id = 0
+            if bbox[2] > bbox[0] and bbox[3] > bbox[1]:
+                faces.append((bbox, points))
 
-    elif requested == "cpu":
-        providers = ["CPUExecutionProvider"]
-        ctx_id = -1
+        previous = self._match_previous([bbox for bbox, _ in faces])
+        tracks = []
 
-    else:
-        if "CUDAExecutionProvider" in available:
-            providers = [
-                "CUDAExecutionProvider",
-                "CPUExecutionProvider",
-            ]
-            ctx_id = 0
-        else:
-            providers = ["CPUExecutionProvider"]
-            ctx_id = -1
+        for index, (bbox, points) in enumerate(faces):
+            track = previous.get(index)
+            known = (
+                self._is_known(frame, points)
+                if track is None or refresh
+                else track.known
+            )
+            tracks.append(Track(bbox, known))
 
-    analyzer = insightface.app.FaceAnalysis(
-        name="buffalo_l",
-        providers=providers,
-    )
+        found = {id(track) for track in previous.values()}
 
-    det_size = parameters["det_size"]
-    analyzer.prepare(
-        ctx_id=ctx_id,
-        det_size=(det_size, det_size),
-    )
+        for track in self._tracks:
+            if (
+                id(track) not in found
+                and not track.known
+                and track.missed < HOLD_FRAMES
+            ):
+                tracks.append(Track(track.bbox, False, track.missed + 1))
 
-    return analyzer, providers
+        self._tracks = tracks
+        return [track.bbox for track in tracks if not track.known]
+
+    def _is_new_scene(self, frame) -> bool:
+        thumbnail = cv2.resize(
+            frame, (64, 36), interpolation=cv2.INTER_AREA
+        )
+        previous, self._thumbnail = self._thumbnail, thumbnail
+
+        return (
+            previous is not None
+            and cv2.absdiff(previous, thumbnail).mean() > SCENE_CHANGE
+        )
+
+    def _match_previous(self, bboxes: list[BBox]) -> dict[int, Track]:
+        """Łączy ramki z poprzednimi, zaczynając od najlepszych par."""
+        pairs = sorted(
+            (
+                (overlap(bbox, track.bbox), index, number)
+                for index, bbox in enumerate(bboxes)
+                for number, track in enumerate(self._tracks)
+            ),
+            reverse=True,
+        )
+        result = {}
+        used = set()
+
+        for score, index, number in pairs:
+            if score < MIN_OVERLAP:
+                break
+
+            if index not in result and number not in used:
+                result[index] = self._tracks[number]
+                used.add(number)
+
+        return result
+
+    def _is_known(self, frame, keypoints) -> bool:
+        self.recognitions += 1
+        embedding = normalize_embedding(
+            self._recognizer.get(frame, Face(kps=keypoints))
+        )
+
+        # Brak poprawnego embeddingu oznacza osobę nieznaną.
+        return embedding is not None and any(
+            float(np.dot(embedding, known)) >= self._threshold
+            for known in self._embeddings
+        )
 
 
-# ==========================================================
-# EMBEDDINGI
-# ==========================================================
-
-def normalize_embedding(embedding):
-    embedding = np.asarray(embedding, dtype=np.float32)
-    norm = np.linalg.norm(embedding)
-
-    if norm < 1e-8:
-        return None
-
-    return embedding / norm
-
-
-def cosine_similarity(embedding_a, embedding_b) -> float:
-    a = normalize_embedding(embedding_a)
-    b = normalize_embedding(embedding_b)
-
-    if a is None or b is None:
-        return -1.0
-
-    return float(np.dot(a, b))
-
-
-# ==========================================================
-# ZDJĘCIA REFERENCYJNE
-# ==========================================================
-
-def load_reference_embeddings(
-    analyzer,
-    reference_dir: Path,
-) -> list[dict]:
+def blur_face(frame, bbox: BBox, padding: float, strength: int) -> None:
     """
-    Ładuje zdjęcia referencyjne z przekazanego katalogu.
+    Rozmywa twarz proporcjonalnie do jej wielkości.
 
-    Każde zdjęcie powinno zawierać dokładnie jedną twarz.
+    Obszar jest zmniejszany do kilkunastu punktów i z powrotem
+    powiększany, więc duże zbliżenie traci tyle samo szczegółów co mała
+    twarz w tle.
     """
+    x1, y1, x2, y2 = bbox
+    face_width, face_height = x2 - x1, y2 - y1
+    pad_x, pad_y = int(face_width * padding), int(face_height * padding)
 
-    if not reference_dir.exists():
-        raise RuntimeError(
-            f"Nie znaleziono katalogu zdjęć referencyjnych: "
-            f"{reference_dir}"
-        )
+    region = frame[
+        max(0, y1 - pad_y):y2 + pad_y,
+        max(0, x1 - pad_x):x2 + pad_x,
+    ]
+    height, width = region.shape[:2]
 
-    extensions = {
-        ".jpg", ".jpeg", ".png", ".webp", ".bmp"
-    }
-
-    image_files = sorted(
-        path
-        for path in reference_dir.iterdir()
-        if path.is_file()
-        and path.suffix.lower() in extensions
-    )
-
-    if not image_files:
-        raise RuntimeError(
-            "Nie znaleziono zdjęć referencyjnych."
-        )
-
-    references = []
-
-    for image_path in image_files:
-        image = cv2.imread(str(image_path))
-
-        if image is None:
-            continue
-
-        faces = analyzer.get(image)
-
-        # Nie używamy zdjęć bez twarzy ani z wieloma twarzami.
-        if len(faces) != 1:
-            continue
-
-        embedding = normalize_embedding(faces[0].embedding)
-
-        if embedding is None:
-            continue
-
-        references.append({
-            "path": image_path,
-            "embedding": embedding,
-        })
-
-    if not references:
-        raise RuntimeError(
-            "Nie udało się załadować prawidłowych zdjęć "
-            "referencyjnych. Sprawdź, czy każde zdjęcie "
-            "zawiera jedną dobrze widoczną twarz."
-        )
-
-    return references
-
-
-# ==========================================================
-# ROZPOZNAWANIE
-# ==========================================================
-
-def find_best_reference(face_embedding, references):
-    face_embedding = normalize_embedding(face_embedding)
-
-    if face_embedding is None:
-        return None, -1.0
-
-    best_reference = None
-    best_similarity = -1.0
-
-    for reference in references:
-        similarity = cosine_similarity(
-            face_embedding,
-            reference["embedding"],
-        )
-
-        if similarity > best_similarity:
-            best_similarity = similarity
-            best_reference = reference
-
-    return best_reference, best_similarity
-
-
-def is_known_person(
-    face,
-    references,
-    recognition_threshold: float,
-):
-    reference, similarity = find_best_reference(
-        face.embedding,
-        references,
-    )
-
-    # Brak poprawnego embeddingu oznacza osobę nieznaną.
-    matched = (
-        reference is not None
-        and similarity >= recognition_threshold
-    )
-
-    return matched, similarity, reference
-
-
-# ==========================================================
-# ROZMYWANIE
-# ==========================================================
-
-def blur_face(
-    frame,
-    x1: int,
-    y1: int,
-    x2: int,
-    y2: int,
-    padding: float,
-    blur_kernel: int,
-):
-    height, width = frame.shape[:2]
-
-    face_width = max(1, x2 - x1)
-    face_height = max(1, y2 - y1)
-
-    pad_x = int(face_width * padding)
-    pad_y = int(face_height * padding)
-
-    left = max(0, x1 - pad_x)
-    top = max(0, y1 - pad_y)
-    right = min(width, x2 + pad_x)
-    bottom = min(height, y2 + pad_y)
-
-    if right <= left or bottom <= top:
+    if height == 0 or width == 0:
         return
 
-    region = frame[top:bottom, left:right]
-
-    if region.size == 0:
-        return
-
-    kernel = blur_kernel
-
-    # Dopasuj kernel do rozmiaru obszaru.
-    max_kernel = min(region.shape[0], region.shape[1])
-
-    if max_kernel < 3:
-        return
-
-    if kernel > max_kernel:
-        kernel = max_kernel
-
-    if kernel % 2 == 0:
-        kernel -= 1
-
-    if kernel < 3:
-        return
-
-    blurred = cv2.GaussianBlur(
+    # Siła 31, 51 i 71 to ok. 13, 8 i 6 punktów na szerokość twarzy.
+    points = max(2.0, min(400 / strength, 16.0, face_width / 3))
+    scale = points / face_width
+    small = cv2.resize(
         region,
-        (kernel, kernel),
-        0,
+        (max(1, round(width * scale)), max(1, round(height * scale))),
+        interpolation=cv2.INTER_AREA,
+    )
+    small = cv2.GaussianBlur(small, (3, 3), 0)
+    region[:] = cv2.resize(
+        small, (width, height), interpolation=cv2.INTER_LINEAR
     )
 
-    frame[top:bottom, left:right] = blurred
-
-
-# ==========================================================
-# DETEKCJA I ROZPOZNAWANIE TWARZY
-# ==========================================================
-
-def process_faces(
-    analyzer,
-    frame,
-    references,
-    recognition_threshold: float,
-):
-    faces = analyzer.get(frame)
-    results = []
-
-    frame_height, frame_width = frame.shape[:2]
-
-    for face in faces:
-        bbox = face.bbox
-
-        if bbox is None:
-            continue
-
-        x1, y1, x2, y2 = map(int, bbox)
-
-        # Ogranicz ramkę do granic obrazu.
-        x1 = max(0, min(x1, frame_width - 1))
-        y1 = max(0, min(y1, frame_height - 1))
-        x2 = max(0, min(x2, frame_width))
-        y2 = max(0, min(y2, frame_height))
-
-        if x2 <= x1 or y2 <= y1:
-            continue
-
-        matched, similarity, reference = is_known_person(
-            face,
-            references,
-            recognition_threshold,
-        )
-
-        results.append({
-            "bbox": (x1, y1, x2, y2),
-            "matched": matched,
-            "similarity": similarity,
-            "reference": reference,
-        })
-
-    return results
-
-
-# ==========================================================
-# GŁÓWNA FUNKCJA MODUŁU
-# ==========================================================
 
 def selective_face_blur(
     project_path: Path,
     input_file: Path,
-    reference_dir: Path,
+    embeddings: list[np.ndarray],
+    analyzer,
     parameters: dict | None = None,
-    progress_callback=None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> Path:
     """
-    Rozpoznaje twarze i rozmywa twarze niedopasowane
-    do przekazanych zdjęć referencyjnych.
+    Rozmywa twarze niedopasowane do podanych embeddingów.
 
-    Wszystkie pliki wynikowe zapisuje bezpośrednio
-    w katalogu projektu.
-
-    progress_callback:
-        funkcja(current_frame, total_frames)
+    on_progress otrzymuje numer klatki i szacowaną liczbę klatek.
     """
-
-    project_path = Path(project_path).resolve()
-    input_file = Path(input_file).resolve()
-    reference_dir = Path(reference_dir).resolve()
-
-    if not project_path.is_dir():
-        raise RuntimeError("Katalog projektu nie istnieje.")
-
-    if not input_file.is_file():
-        raise RuntimeError("Nie znaleziono pliku wejściowego.")
-
-    # Zabezpieczenie: plik wejściowy musi leżeć w projekcie.
-    if input_file.parent != project_path:
-        raise RuntimeError(
-            "Plik wejściowy musi znajdować się bezpośrednio "
-            "w katalogu projektu."
-        )
-
     params = get_parameters(parameters)
-
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-
-    final_output = project_path / f"face_blur_{timestamp}.mp4"
-    temp_output = project_path / f"face_blur_temp_{timestamp}.mp4"
-
-    cap = cv2.VideoCapture(str(input_file))
-
-    if not cap.isOpened():
-        raise RuntimeError("Nie można otworzyć pliku wideo.")
-
-    out = None
-    start_time = time.time()
+    tracker = FaceTracker(
+        analyzer,
+        embeddings,
+        params["recognition_threshold"],
+        params["recognition_frames"],
+    )
+    [output_file] = new_output_paths(project_path, "face_blur", ".mp4")
+    started = time.monotonic()
+    capture = cv2.VideoCapture(str(input_file))
+    encoder = None
+    frame_index = 0
 
     try:
-        fps = cap.get(cv2.CAP_PROP_FPS)
-        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if not capture.isOpened():
+            raise RuntimeError("Nie można otworzyć pliku wideo.")
 
-        if fps <= 0:
-            fps = 25.0
-
-        if width <= 0 or height <= 0:
-            raise RuntimeError(
-                "Nie udało się odczytać rozdzielczości filmu."
-            )
-
-        # --------------------------------------------------
-        # Model i referencje
-        # --------------------------------------------------
-
-        analyzer, providers = create_face_analyzer(params)
-
-        references = load_reference_embeddings(
-            analyzer,
-            reference_dir,
-        )
-
-        # --------------------------------------------------
-        # Zapis klatek do pliku tymczasowego
-        # --------------------------------------------------
-
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-
-        out = cv2.VideoWriter(
-            str(temp_output),
-            fourcc,
-            fps,
-            (width, height),
-        )
-
-        if not out.isOpened():
-            raise RuntimeError(
-                "Nie można utworzyć pliku tymczasowego wideo."
-            )
-
-        frame_index = 0
+        fps = capture.get(cv2.CAP_PROP_FPS)
+        total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
 
         while True:
-            ret, frame = cap.read()
+            success, frame = capture.read()
 
-            if not ret:
+            if not success:
                 break
 
             frame_index += 1
 
-            face_results = process_faces(
-                analyzer,
-                frame,
-                references,
-                params["recognition_threshold"],
-            )
+            if encoder is None:
+                height, width = frame.shape[:2]
+                encoder = FrameEncoder(
+                    output_file, input_file, width, height,
+                    fps if fps > 0 else 25.0,
+                    params["ffmpeg_preset"], params["ffmpeg_crf"],
+                )
 
-            for result in face_results:
-                # Dopasowana osoba zostaje bez rozmycia.
-                if result["matched"]:
-                    continue
-
-                x1, y1, x2, y2 = result["bbox"]
-
+            for bbox in tracker.update(frame):
                 blur_face(
-                    frame,
-                    x1,
-                    y1,
-                    x2,
-                    y2,
-                    params["blur_padding"],
-                    params["blur_kernel"],
+                    frame, bbox,
+                    params["blur_padding"], params["blur_kernel"],
                 )
 
-            out.write(frame)
+            encoder.write(frame)
 
-            if (
-                progress_callback is not None
-                and (
-                    frame_index % 10 == 0
-                    or frame_index == total_frames
-                )
-            ):
-                progress_callback(frame_index, total_frames)
+            if on_progress is not None and frame_index % 10 == 0:
+                on_progress(frame_index, total_frames)
 
+        if encoder is None:
+            raise RuntimeError("Film nie zawiera żadnej klatki.")
+
+        encoder.finish()
+
+    except BaseException:
+        if encoder is not None:
+            encoder.abort()
+        raise
     finally:
-        cap.release()
+        capture.release()
 
-        if out is not None:
-            out.release()
-
-    # ------------------------------------------------------
-    # Konwersja do H.264
-    # ------------------------------------------------------
-
-    ffmpeg_path = shutil.which("ffmpeg")
-
-    if not ffmpeg_path:
-        temp_output.unlink(missing_ok=True)
-        raise RuntimeError(
-            "Nie znaleziono FFmpeg w PATH. "
-            "Zainstaluj FFmpeg lub dodaj go do zmiennej PATH."
-        )
-
-    command = [
-        ffmpeg_path,
-        "-y",
-        "-i", str(temp_output),
-        "-an",
-        "-c:v", "libx264",
-        "-preset", params["ffmpeg_preset"],
-        "-crf", str(params["ffmpeg_crf"]),
-        "-pix_fmt", "yuv420p",
-        str(final_output),
-    ]
-
-    try:
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-
-        if result.returncode != 0:
-            raise RuntimeError(
-                "Błąd podczas kodowania FFmpeg:\n"
-                f"{result.stderr[-4000:]}"
-            )
-
-        if not final_output.exists() or final_output.stat().st_size == 0:
-            raise RuntimeError(
-                "FFmpeg nie utworzył prawidłowego pliku wynikowego."
-            )
-
-    finally:
-        temp_output.unlink(missing_ok=True)
-
-    elapsed = time.time() - start_time
-
-    print(f"[FACE BLUR] Providers: {providers}")
-    print(f"[FACE BLUR] Det size: {params['det_size']}")
-    print(f"[FACE BLUR] Frames: {frame_index}")
-    print(f"[FACE BLUR] Elapsed: {elapsed:.1f} s")
-    print(f"[FACE BLUR] Output: {final_output.name}")
-
-    return final_output
+    logger.info(
+        "Rozmywanie: %d klatek, %d rozpoznań, %.1f s",
+        frame_index, tracker.recognitions, time.monotonic() - started,
+    )
+    return output_file

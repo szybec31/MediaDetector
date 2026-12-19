@@ -1,6 +1,4 @@
 import { useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
-import { useLanguage } from "../../i18n";
 import "./Profiles.css";
 
 import Header from "../Homepage/Header";
@@ -23,18 +21,12 @@ type PersonProfile = {
   photos: ProfilePhoto[];
 };
 
-function createId(): string {
-  return crypto.randomUUID();
-}
-
 function ProfilePage() {
-const { t } = useLanguage();
 const [profiles, setProfiles] = useState<PersonProfile[]>([]);
 const [profileName, setProfileName] = useState("");
 const [showCreateForm, setShowCreateForm] = useState(false);
 const [showInfo, setShowInfo] = useState(false);
 const [error, setError] = useState("");
-const [isLoading, setIsLoading] = useState(true);
 const [activePhoto, setActivePhoto] = useState<{
   profileName: string;
   photos: ProfilePhoto[];
@@ -59,8 +51,6 @@ try {
         ? err.message
         : "Wystąpił błąd podczas pobierania profili."
     );
-} finally {
-    setIsLoading(false);
 }
 };
 
@@ -97,41 +87,6 @@ const handleCreateProfile = async (name: string) => {
   }
 };
 
-
-const handleRenameProfile = async (
-  profileId: number,
-  name: string
-) => {
-  setError("");
-
-  try {
-    const response = await fetch(`http://localhost:8000/api/profiles/${profileId}`, {
-      method: "PATCH",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ name }),
-    });
-
-    const data = await response.json();
-
-    if (!response.ok) {
-      throw new Error(data.detail || "Nie udało się zmienić nazwy.");
-    }
-
-    setProfiles((current) =>
-      current.map((profile) =>
-        profile.id === profileId ? data : profile
-      )
-    );
-  } catch (err) {
-    setError(
-      err instanceof Error
-        ? err.message
-        : "Wystąpił błąd podczas zmiany nazwy."
-    );
-  }
-};
 
 const handleDeleteProfile = async (profileId: number) => {
   setError("");

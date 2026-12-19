@@ -1,6 +1,10 @@
 from pathlib import Path
 from datetime import datetime
 import json
+import re
+
+from modules.transcription import format_segments
+from services.project_files import new_output_paths
 
 
 def load_json_file(file_path: Path) -> dict:
@@ -32,18 +36,30 @@ def normalize_word(word: str) -> str:
         .strip(".,!?;:\"'()[]{}")
     )
 
-def format_timestamp(seconds: float) -> str:
-    total_ms = round(seconds * 1000)
-    minutes, remainder = divmod(total_ms, 60_000)
-    seconds, milliseconds = divmod(remainder, 1000)
+def mask_word(word: str) -> str:
+    """Zamienia słowo na gwiazdki, zachowując spacje i interpunkcję."""
+    core = word.strip().strip(".,!?;:\"'()[]{}")
+    return word.replace(core, "*" * len(core), 1) if core else word
 
-    return f"{minutes:02}:{seconds:02}.{milliseconds:03}"
+
+def mask_words_in_text(text: str, words: set[str]) -> str:
+    """Cenzuruje tekst segmentu, który nie ma znaczników słów."""
+    for word in sorted(words, key=len, reverse=True):
+        text = re.sub(
+            rf"(?<!\w){re.escape(word)}(?!\w)",
+            "*" * len(word),
+            text,
+            flags=re.IGNORECASE,
+        )
+
+    return text
+
 
 def censor_transcription(
     project_path: Path,
     transcription_file: Path,
     detected_words_file: Path,
-) -> Path:
+) -> list[Path]:
 
     transcription = load_json_file(transcription_file)
     detected_words_data = load_json_file(detected_words_file)
@@ -51,14 +67,20 @@ def censor_transcription(
     detected_words = detected_words_data.get("matches", [])
 
     # Zbiór wykrytych słów wraz ze znacznikami czasu.
+    # Wyrażenia wielowyrazowe mają listę "words" ze składowymi słowami.
     detected = {
         (
-            normalize_word(str(item.get("word", ""))),
-            item.get("start"),
-            item.get("end"),
+            normalize_word(str(word.get("word", ""))),
+            word.get("start"),
+            word.get("end"),
         )
         for item in detected_words
+        for word in (item.get("words") or [item])
     }
+    detected_texts = {
+        normalize_word(str(item.get("word", "")))
+        for item in detected_words
+    } - {""}
 
     corrected_segments = []
 
@@ -66,61 +88,40 @@ def censor_transcription(
         corrected_words = []
 
         for word_data in segment.get("words", []):
-            original_word = str(
-                word_data.get("word", "")
-            )
-
-            normalized = normalize_word(original_word)
-
-            start = word_data.get("start")
-            end = word_data.get("end")
+            word = str(word_data.get("word", ""))
 
             is_detected = (
-                normalized,
-                start,
-                end,
+                normalize_word(word),
+                word_data.get("start"),
+                word_data.get("end"),
             ) in detected
 
-            if is_detected:
-                # Liczba gwiazdek odpowiada długości słowa.
-                replacement = "*" * len(normalized)
+            corrected_words.append({
+                **word_data,
+                "word": mask_word(word) if is_detected else word,
+            })
 
-                # Zachowujemy ewentualną spację na początku
-                # słowa z Whispera.
-                if original_word.startswith(" "):
-                    replacement = " " + replacement
-
-                corrected_words.append(replacement)
-            else:
-                corrected_words.append(original_word)
-
-        corrected_text = "".join(corrected_words).strip()
+        if corrected_words:
+            corrected_text = "".join(
+                word["word"] for word in corrected_words
+            ).strip()
+        else:
+            corrected_text = mask_words_in_text(
+                str(segment.get("text", "")),
+                detected_texts,
+            )
 
         corrected_segment = {
             **segment,
             "text": corrected_text,
+            "words": corrected_words,
         }
 
         corrected_segments.append(corrected_segment)
 
-    txt_lines = []
-
-    for segment in corrected_segments:
-        start = format_timestamp(segment["start"])
-        end = format_timestamp(segment["end"])
-        text = segment["text"]
-
-        txt_lines.append(f"{start}-{end}    {text}")
-
-    corrected_full_text = "\n".join(txt_lines)
-
-    timestamp = datetime.now().strftime("%d-%m-%Y_%H-%M-%S")
-
-    output_file = (
-        project_path
-        / f"censored_transcription_{timestamp}.json"
+    txt_file, output_file = new_output_paths(
+        project_path, "censored_transcription", ".txt", ".json"
     )
-    txt_file = project_path / f"censored_transcription_{timestamp}.txt"
 
     output_data = {
         "source_transcription": transcription_file.name,
@@ -131,7 +132,7 @@ def censor_transcription(
     }
 
     txt_file.write_text(
-        corrected_full_text,
+        format_segments(corrected_segments),
         encoding="utf-8",
     )
 
